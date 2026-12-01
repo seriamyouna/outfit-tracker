@@ -1,17 +1,24 @@
 const EXTENSION_NAME = 'outfit-tracker';
 const METADATA_KEY = 'outfit_tracker_v1';
+const USER_CHAR_KEY = '__user__';
 
 let selectedCharKey = null;
 let isScanning = false;
 
 /**
  * Ensures chatMetadata has a valid structure for this chat.
- * Structure: { characters: { [charKey]: { name: string, items: Array<{ id, name, status, notes }> } } }
+ * Structure: {
+ *   characters: { [charKey]: { name: string, items: Array<{ id, name, status, notes }> } },
+ *   panelPos: { left: number, top: number } | null
+ * }
  */
 function getOutfitState() {
     const { chatMetadata } = SillyTavern.getContext();
     if (!chatMetadata[METADATA_KEY]) {
-        chatMetadata[METADATA_KEY] = { characters: {} };
+        chatMetadata[METADATA_KEY] = { characters: {}, panelPos: null };
+    }
+    if (!chatMetadata[METADATA_KEY].characters) {
+        chatMetadata[METADATA_KEY].characters = {};
     }
     return chatMetadata[METADATA_KEY];
 }
@@ -23,8 +30,7 @@ async function persistOutfitState() {
 }
 
 /**
- * Resolves active characters in either 1-on-1 or group chat.
- * Uses avatar filename as a stable key instead of volatile characterId array indices.
+ * Resolves active AI characters plus the current user Persona in 1-on-1 or group chat.
  */
 function getActiveCharacters() {
     const context = SillyTavern.getContext();
@@ -36,14 +42,22 @@ function getActiveCharacters() {
             for (const avatar of group.members) {
                 const char = context.characters.find((c) => c.avatar === avatar);
                 if (char) {
-                    active.push({ key: char.avatar, name: char.name });
+                    active.push({ key: char.avatar, name: char.name, isUser: false });
                 }
             }
         }
     } else if (context.characterId !== undefined && context.characters[context.characterId]) {
         const char = context.characters[context.characterId];
-        active.push({ key: char.avatar, name: char.name });
+        active.push({ key: char.avatar, name: char.name, isUser: false });
     }
+
+    const personaName = (context.name1 || 'Persona').trim();
+    active.push({
+        key: USER_CHAR_KEY,
+        name: `${personaName} (Persona)`,
+        rawName: personaName,
+        isUser: true,
+    });
 
     return active;
 }
@@ -55,6 +69,8 @@ function ensureCharacterEntry(charKey, charName) {
             name: charName,
             items: [],
         };
+    } else {
+        state.characters[charKey].name = charName;
     }
     return state.characters[charKey];
 }
@@ -118,8 +134,16 @@ async function scanLatestMessageForChanges() {
     const activeChars = getActiveCharacters();
     if (activeChars.length === 0) return;
 
-    // Determine target character (speaker in group chat, or active 1-on-1 char)
-    const target = activeChars.find((c) => c.name === lastMsg.name) || activeChars[0];
+    const personaName = (context.name1 || '').trim();
+    let target = activeChars.find((c) => !c.isUser && c.name === lastMsg.name);
+
+    if (!target && (lastMsg.is_user || (personaName && lastMsg.name === personaName))) {
+        target = activeChars.find((c) => c.isUser);
+    }
+    if (!target) {
+        target = activeChars[0];
+    }
+
     const charState = ensureCharacterEntry(target.key, target.name);
 
     const quietPrompt = [
@@ -176,6 +200,89 @@ function extractJsonObject(text) {
     } catch {
         return null;
     }
+}
+
+/**
+ * Applies saved panel position from chatMetadata, or resets to default top-right.
+ */
+function applySavedPanelPosition() {
+    const state = getOutfitState();
+    const panel = $('#outfit-tracker-sidebar')[0];
+    if (!panel) return;
+
+    if (state.panelPos && typeof state.panelPos.left === 'number' && typeof state.panelPos.top === 'number') {
+        const maxLeft = Math.max(0, window.innerWidth - panel.offsetWidth - 8);
+        const maxTop = Math.max(0, window.innerHeight - panel.offsetHeight - 8);
+        const clampedLeft = Math.min(Math.max(8, state.panelPos.left), maxLeft);
+        const clampedTop = Math.min(Math.max(8, state.panelPos.top), maxTop);
+
+        panel.style.setProperty('left', `${clampedLeft}px`, 'important');
+        panel.style.setProperty('top', `${clampedTop}px`, 'important');
+        panel.style.setProperty('right', 'auto', 'important');
+    } else {
+        panel.style.removeProperty('left');
+        panel.style.removeProperty('right');
+        panel.style.setProperty('top', '60px', 'important');
+    }
+}
+
+/**
+ * Enables dragging the sidebar via its header bar and saves position on release.
+ */
+function initDragBehavior() {
+    const panel = document.getElementById('outfit-tracker-sidebar');
+    const header = panel?.querySelector('.outfit-tracker-header');
+    if (!panel || !header) return;
+
+    let isDragging = false;
+    let offsetX = 0;
+    let offsetY = 0;
+
+    header.addEventListener('pointerdown', (e) => {
+        if (e.target.closest('button')) return;
+        isDragging = true;
+        header.classList.add('dragging');
+        header.setPointerCapture(e.pointerId);
+
+        const rect = panel.getBoundingClientRect();
+        offsetX = e.clientX - rect.left;
+        offsetY = e.clientY - rect.top;
+
+        panel.style.setProperty('left', `${rect.left}px`, 'important');
+        panel.style.setProperty('top', `${rect.top}px`, 'important');
+        panel.style.setProperty('right', 'auto', 'important');
+    });
+
+    header.addEventListener('pointermove', (e) => {
+        if (!isDragging) return;
+        const maxLeft = Math.max(8, window.innerWidth - panel.offsetWidth - 8);
+        const maxTop = Math.max(8, window.innerHeight - panel.offsetHeight - 8);
+        const nextLeft = Math.min(Math.max(8, e.clientX - offsetX), maxLeft);
+        const nextTop = Math.min(Math.max(8, e.clientY - offsetY), maxTop);
+
+        panel.style.setProperty('left', `${nextLeft}px`, 'important');
+        panel.style.setProperty('top', `${nextTop}px`, 'important');
+    });
+
+    const finishDrag = async (e) => {
+        if (!isDragging) return;
+        isDragging = false;
+        header.classList.remove('dragging');
+        if (header.hasPointerCapture?.(e.pointerId)) {
+            header.releasePointerCapture(e.pointerId);
+        }
+
+        const rect = panel.getBoundingClientRect();
+        const state = getOutfitState();
+        state.panelPos = {
+            left: Math.round(rect.left),
+            top: Math.round(rect.top),
+        };
+        await persistOutfitState();
+    };
+
+    header.addEventListener('pointerup', finishDrag);
+    header.addEventListener('pointercancel', finishDrag);
 }
 
 function renderUI() {
@@ -289,11 +396,9 @@ const SIDEBAR_HTML = `
 jQuery(async () => {
     const context = SillyTavern.getContext();
 
-    // Remove any stale instance and append directly to body
     $('#outfit-tracker-sidebar').remove();
     $('body').append(SIDEBAR_HTML);
 
-    // Add drawer inside the Extensions menu
     const drawerHtml = `
         <div id="outfit-tracker-drawer-settings" class="inline-drawer">
             <div class="inline-drawer-toggle inline-drawer-header">
@@ -311,9 +416,7 @@ jQuery(async () => {
     $('#extensions_settings').append(drawerHtml);
 
     const toggleSidebar = () => {
-        const el = $('#outfit-tracker-sidebar');
-        el.toggleClass('collapsed');
-        console.log(`[${EXTENSION_NAME}] Sidebar toggled. Hidden:`, el.hasClass('collapsed'));
+        $('#outfit-tracker-sidebar').toggleClass('collapsed');
     };
 
     $('#ot-show-sidebar-btn').on('click', toggleSidebar);
@@ -339,6 +442,7 @@ jQuery(async () => {
         selectedCharKey = null;
         renderUI();
         updatePromptInjection();
+        applySavedPanelPosition();
     });
 
     context.eventSource.on(context.event_types.CHARACTER_MESSAGE_RENDERED, async () => {
@@ -347,7 +451,9 @@ jQuery(async () => {
         }
     });
 
+    initDragBehavior();
+    applySavedPanelPosition();
     renderUI();
     updatePromptInjection();
-    console.log(`[${EXTENSION_NAME}] Loaded successfully. Sidebar element count:`, $('#outfit-tracker-sidebar').length);
+    console.log(`[${EXTENSION_NAME}] Loaded successfully.`);
 });
