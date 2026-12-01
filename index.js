@@ -63,11 +63,14 @@ function ensureCharacterEntry(charKey, charName) {
  * Injects a concise outfit block into the prompt via setExtensionPrompt.
  */
 function updatePromptInjection() {
-    const { setExtensionPrompt, extension_prompt_types, extension_prompt_roles } = SillyTavern.getContext();
+    const context = SillyTavern.getContext();
+    const { setExtensionPrompt, extension_prompt_types, extension_prompt_roles } = context;
     const shouldInject = $('#ot-inject-prompt').prop('checked');
+    const promptType = extension_prompt_types?.IN_CHAT ?? 1;
+    const promptRole = extension_prompt_roles?.SYSTEM ?? 0;
 
     if (!shouldInject) {
-        setExtensionPrompt(EXTENSION_NAME, '', extension_prompt_types.IN_CHAT, 1);
+        setExtensionPrompt(EXTENSION_NAME, '', promptType, 1);
         return;
     }
 
@@ -94,10 +97,10 @@ function updatePromptInjection() {
     setExtensionPrompt(
         EXTENSION_NAME,
         block,
-        extension_prompt_types.IN_CHAT,
+        promptType,
         1,
         false,
-        extension_prompt_roles.SYSTEM,
+        promptRole,
     );
 }
 
