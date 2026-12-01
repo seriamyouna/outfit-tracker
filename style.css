@@ -1,7 +1,8 @@
 .outfit-tracker-drawer {
     position: fixed !important;
-    top: 60px !important;
-    right: 12px !important;
+    top: 60px;
+    right: 12px;
+    left: auto;
     width: 310px !important;
     max-height: calc(100vh - 80px) !important;
     background: var(--SmartThemeBlurTintColor, #1b1e24) !important;
@@ -25,6 +26,12 @@
     justify-content: space-between;
     align-items: center;
     font-weight: bold;
+    cursor: grab;
+    user-select: none;
+}
+
+.outfit-tracker-header.dragging {
+    cursor: grabbing;
 }
 
 .outfit-tracker-controls {
@@ -53,6 +60,7 @@
     font-size: 0.85em;
     opacity: 0.7;
     background: rgba(255, 255, 255, 0.05);
+    white-space: nowrap;
 }
 
 .ot-tab.active {
@@ -60,7 +68,7 @@
     background: var(--SmartThemeQuoteColor, #4a6fa5);
 }
 
-.outfit-tracker-items {
+.ot-items-container {
     overflow-y: auto;
     display: flex;
     flex-direction: column;
