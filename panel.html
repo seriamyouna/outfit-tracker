@@ -1,0 +1,289 @@
+const EXTENSION_NAME = 'outfit-tracker';
+const METADATA_KEY = 'outfit_tracker_v1';
+
+let selectedCharKey = null;
+let isScanning = false;
+
+/**
+ * Ensures chatMetadata has a valid structure for this chat.
+ * Structure: { characters: { [charKey]: { name: string, items: Array<{ id, name, status, notes }> } } }
+ */
+function getOutfitState() {
+    const { chatMetadata } = SillyTavern.getContext();
+    if (!chatMetadata[METADATA_KEY]) {
+        chatMetadata[METADATA_KEY] = { characters: {} };
+    }
+    return chatMetadata[METADATA_KEY];
+}
+
+async function persistOutfitState() {
+    const { saveMetadata } = SillyTavern.getContext();
+    await saveMetadata();
+    updatePromptInjection();
+}
+
+/**
+ * Resolves active characters in either 1-on-1 or group chat.
+ * Uses avatar filename as a stable key instead of volatile characterId array indices.
+ */
+function getActiveCharacters() {
+    const context = SillyTavern.getContext();
+    const active = [];
+
+    if (context.groupId) {
+        const group = context.groups.find((g) => g.id === context.groupId);
+        if (group && Array.isArray(group.members)) {
+            for (const avatar of group.members) {
+                const char = context.characters.find((c) => c.avatar === avatar);
+                if (char) {
+                    active.push({ key: char.avatar, name: char.name });
+                }
+            }
+        }
+    } else if (context.characterId !== undefined && context.characters[context.characterId]) {
+        const char = context.characters[context.characterId];
+        active.push({ key: char.avatar, name: char.name });
+    }
+
+    return active;
+}
+
+function ensureCharacterEntry(charKey, charName) {
+    const state = getOutfitState();
+    if (!state.characters[charKey]) {
+        state.characters[charKey] = {
+            name: charName,
+            items: [],
+        };
+    }
+    return state.characters[charKey];
+}
+
+/**
+ * Injects a concise outfit block into the prompt via setExtensionPrompt.
+ */
+function updatePromptInjection() {
+    const { setExtensionPrompt, extension_prompt_types, extension_prompt_roles } = SillyTavern.getContext();
+    const shouldInject = $('#ot-inject-prompt').prop('checked');
+
+    if (!shouldInject) {
+        setExtensionPrompt(EXTENSION_NAME, '', extension_prompt_types.IN_CHAT, 1);
+        return;
+    }
+
+    const activeChars = getActiveCharacters();
+    const state = getOutfitState();
+    const lines = [];
+
+    for (const { key, name } of activeChars) {
+        const entry = state.characters[key];
+        if (!entry || entry.items.length === 0) continue;
+
+        const formatted = entry.items
+            .map((item) => {
+                const status = item.status ? ` [${item.status}]` : '';
+                const notes = item.notes ? ` (${item.notes})` : '';
+                return `${item.name}${status}${notes}`;
+            })
+            .join(', ');
+
+        lines.push(`${name}: ${formatted}`);
+    }
+
+    const block = lines.length > 0 ? `[Current Outfits]\n${lines.join('\n')}` : '';
+    setExtensionPrompt(
+        EXTENSION_NAME,
+        block,
+        extension_prompt_types.IN_CHAT,
+        1,
+        false,
+        extension_prompt_roles.SYSTEM,
+    );
+}
+
+/**
+ * Runs a background quiet prompt to extract outfit changes from the latest message.
+ */
+async function scanLatestMessageForChanges() {
+    if (isScanning) return;
+    const context = SillyTavern.getContext();
+    if (!context.chat || context.chat.length === 0) return;
+
+    const lastMsg = context.chat[context.chat.length - 1];
+    if (!lastMsg || !lastMsg.mes) return;
+
+    const activeChars = getActiveCharacters();
+    if (activeChars.length === 0) return;
+
+    // Determine target character (speaker in group chat, or active 1-on-1 char)
+    const target = activeChars.find((c) => c.name === lastMsg.name) || activeChars[0];
+    const charState = ensureCharacterEntry(target.key, target.name);
+
+    const quietPrompt = [
+        `Analyze the latest roleplay message and update ${target.name}'s current clothing/outfit state.`,
+        `Current tracked outfit JSON: ${JSON.stringify(charState.items)}`,
+        `Latest message from ${lastMsg.name}: "${lastMsg.mes}"`,
+        `Return ONLY valid JSON matching this exact schema (no markdown fences, no commentary):`,
+        `{"items":[{"name":"string","status":"worn|adjusted|removed","notes":"string"}]}`,
+        `Keep unchanged items intact. Update status/notes or add/remove items ONLY if explicitly indicated in the message.`,
+    ].join('\n');
+
+    isScanning = true;
+    $('#ot-scan-btn').prop('disabled', true);
+
+    try {
+        const rawResponse = await context.generateQuietPrompt({
+            quietPrompt,
+            quietToLoud: false,
+            skipWIAN: true,
+        });
+
+        const parsed = extractJsonObject(rawResponse);
+        if (parsed && Array.isArray(parsed.items)) {
+            charState.items = parsed.items.map((item) => ({
+                id: crypto.randomUUID(),
+                name: String(item.name || '').trim(),
+                status: String(item.status || 'worn').trim(),
+                notes: String(item.notes || '').trim(),
+            })).filter((item) => item.name.length > 0);
+
+            await persistOutfitState();
+            renderUI();
+        }
+    } catch (err) {
+        console.error(`[${EXTENSION_NAME}] Failed to parse outfit update:`, err);
+    } finally {
+        isScanning = false;
+        $('#ot-scan-btn').prop('disabled', false);
+    }
+}
+
+/**
+ * Safely extracts the first JSON object from LLM text output.
+ */
+function extractJsonObject(text) {
+    if (!text) return null;
+    const cleaned = text.replace(/```json|```/gi, '').trim();
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) return null;
+
+    try {
+        return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+    } catch {
+        return null;
+    }
+}
+
+function renderUI() {
+    const activeChars = getActiveCharacters();
+    const tabsEl = $('#ot-character-tabs');
+    const itemsEl = $('#ot-items-container');
+    tabsEl.empty();
+    itemsEl.empty();
+
+    if (activeChars.length === 0) {
+        itemsEl.append('<small style="opacity:0.7;">Open a character or group chat to track outfits.</small>');
+        return;
+    }
+
+    if (!selectedCharKey || !activeChars.some((c) => c.key === selectedCharKey)) {
+        selectedCharKey = activeChars[0].key;
+    }
+
+    for (const char of activeChars) {
+        ensureCharacterEntry(char.key, char.name);
+        const tab = $('<div class="ot-tab"></div>')
+            .text(char.name)
+            .toggleClass('active', char.key === selectedCharKey)
+            .on('click', () => {
+                selectedCharKey = char.key;
+                renderUI();
+            });
+        tabsEl.append(tab);
+    }
+
+    const currentEntry = getOutfitState().characters[selectedCharKey];
+    if (!currentEntry || currentEntry.items.length === 0) {
+        itemsEl.append('<small style="opacity:0.7;">No items tracked yet. Click "+ Add Item" or "Sync".</small>');
+        return;
+    }
+
+    currentEntry.items.forEach((item, idx) => {
+        const card = $('<div class="ot-item-card"></div>');
+        const topRow = $('<div class="ot-item-row"></div>');
+
+        const nameInput = $('<input type="text" placeholder="Item (e.g., Leather jacket)" />')
+            .val(item.name)
+            .on('change', async (e) => {
+                item.name = e.target.value;
+                await persistOutfitState();
+            });
+
+        const statusInput = $('<input type="text" style="max-width:85px;" placeholder="Status" />')
+            .val(item.status)
+            .on('change', async (e) => {
+                item.status = e.target.value;
+                await persistOutfitState();
+            });
+
+        const delBtn = $('<button class="menu_button" title="Remove item"><i class="fa-solid fa-trash"></i></button>')
+            .on('click', async () => {
+                currentEntry.items.splice(idx, 1);
+                await persistOutfitState();
+                renderUI();
+            });
+
+        const notesInput = $('<input type="text" class="ot-notes" placeholder="Notes (e.g., unbuttoned, mud on hem)" />')
+            .val(item.notes)
+            .on('change', async (e) => {
+                item.notes = e.target.value;
+                await persistOutfitState();
+            });
+
+        topRow.append(nameInput, statusInput, delBtn);
+        card.append(topRow, notesInput);
+        itemsEl.append(card);
+    });
+}
+
+jQuery(async () => {
+    const context = SillyTavern.getContext();
+    const html = await context.renderExtensionTemplateAsync(`third-party/${EXTENSION_NAME}`, 'panel');
+    $('body').append(html);
+
+    $('#ot-toggle-btn').on('click', () => {
+        $('#outfit-tracker-sidebar').toggleClass('collapsed');
+    });
+
+    $('#ot-scan-btn').on('click', () => scanLatestMessageForChanges());
+    $('#ot-inject-prompt').on('change', () => updatePromptInjection());
+
+    $('#ot-add-item-btn').on('click', async () => {
+        if (!selectedCharKey) return;
+        const entry = getOutfitState().characters[selectedCharKey];
+        entry.items.push({
+            id: crypto.randomUUID(),
+            name: 'New item',
+            status: 'worn',
+            notes: '',
+        });
+        await persistOutfitState();
+        renderUI();
+    });
+
+    context.eventSource.on(context.event_types.CHAT_CHANGED, () => {
+        selectedCharKey = null;
+        renderUI();
+        updatePromptInjection();
+    });
+
+    context.eventSource.on(context.event_types.CHARACTER_MESSAGE_RENDERED, async () => {
+        if ($('#ot-auto-scan').prop('checked')) {
+            await scanLatestMessageForChanges();
+        }
+    });
+
+    renderUI();
+    updatePromptInjection();
+});
