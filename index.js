@@ -250,43 +250,74 @@ function renderUI() {
     });
 }
 
+const SIDEBAR_HTML = `
+<div id="outfit-tracker-sidebar" class="outfit-tracker-drawer">
+    <div class="outfit-tracker-header">
+        <span><i class="fa-solid fa-shirt"></i> Outfit Tracker</span>
+        <div class="outfit-tracker-controls">
+            <button id="ot-scan-btn" class="menu_button" title="Scan last message for outfit changes">
+                <i class="fa-solid fa-wand-magic-sparkles"></i> Sync
+            </button>
+            <button id="ot-toggle-btn" class="menu_button" title="Hide Sidebar">
+                <i class="fa-solid fa-xmark"></i>
+            </button>
+        </div>
+    </div>
+
+    <div class="outfit-tracker-options">
+        <label class="checkbox_label">
+            <input type="checkbox" id="ot-auto-scan" checked />
+            <span>Auto-sync on AI reply</span>
+        </label>
+        <label class="checkbox_label">
+            <input type="checkbox" id="ot-inject-prompt" checked />
+            <span>Inject into prompt</span>
+        </label>
+    </div>
+
+    <div id="ot-character-tabs" class="outfit-tracker-tabs"></div>
+    <div id="ot-items-container" class="outfit-tracker-items"></div>
+
+    <div class="outfit-tracker-footer">
+        <button id="ot-add-item-btn" class="menu_button" style="width: 100%;">
+            <i class="fa-solid fa-plus"></i> Add Item
+        </button>
+    </div>
+</div>
+`;
+
 jQuery(async () => {
     const context = SillyTavern.getContext();
 
-    // Resolve template path dynamically from this script's URL
-    const scriptUrl = new URL(import.meta.url);
-    const extPath = scriptUrl.pathname
-        .replace(/^\/scripts\/extensions\//, '')
-        .replace(/\/index\.js$/, '');
+    // Remove any stale instance and append directly to body
+    $('#outfit-tracker-sidebar').remove();
+    $('body').append(SIDEBAR_HTML);
 
-    try {
-        const html = await context.renderExtensionTemplateAsync(extPath, 'panel');
-        $('body').append(html);
-    } catch (err) {
-        console.error(`[${EXTENSION_NAME}] Failed to load panel.html from "${extPath}":`, err);
-        return;
-    }
-
-    // Add a drawer inside the standard Extensions menu so you can always toggle/verify it
+    // Add drawer inside the Extensions menu
     const drawerHtml = `
-        <div class="inline-drawer">
+        <div id="outfit-tracker-drawer-settings" class="inline-drawer">
             <div class="inline-drawer-toggle inline-drawer-header">
                 <b>Outfit Tracker</b>
                 <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
             </div>
             <div class="inline-drawer-content">
-                <button id="ot-show-sidebar-btn" class="menu_button">Show / Hide Floating Sidebar</button>
+                <button id="ot-show-sidebar-btn" class="menu_button" style="width: 100%; white-space: normal;">
+                    Show / Hide Floating Sidebar
+                </button>
             </div>
         </div>
     `;
+    $('#outfit-tracker-drawer-settings').remove();
     $('#extensions_settings').append(drawerHtml);
-    $('#ot-show-sidebar-btn').on('click', () => {
-        $('#outfit-tracker-sidebar').toggleClass('collapsed');
-    });
 
-    $('#ot-toggle-btn').on('click', () => {
-        $('#outfit-tracker-sidebar').toggleClass('collapsed');
-    });
+    const toggleSidebar = () => {
+        const el = $('#outfit-tracker-sidebar');
+        el.toggleClass('collapsed');
+        console.log(`[${EXTENSION_NAME}] Sidebar toggled. Hidden:`, el.hasClass('collapsed'));
+    };
+
+    $('#ot-show-sidebar-btn').on('click', toggleSidebar);
+    $('#ot-toggle-btn').on('click', toggleSidebar);
 
     $('#ot-scan-btn').on('click', () => scanLatestMessageForChanges());
     $('#ot-inject-prompt').on('change', () => updatePromptInjection());
@@ -318,5 +349,5 @@ jQuery(async () => {
 
     renderUI();
     updatePromptInjection();
-    console.log(`[${EXTENSION_NAME}] Loaded successfully.`);
+    console.log(`[${EXTENSION_NAME}] Loaded successfully. Sidebar element count:`, $('#outfit-tracker-sidebar').length);
 });

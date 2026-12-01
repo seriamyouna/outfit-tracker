@@ -1,24 +1,23 @@
 .outfit-tracker-drawer {
-    position: fixed;
-    top: 45px;
-    right: 0;
-    width: 310px;
-    max-height: calc(100vh - 60px);
-    background: var(--SmartThemeBlurTintColor, #1b1e24);
-    border-left: 1px solid var(--SmartThemeBorderColor, #444);
-    border-bottom: 1px solid var(--SmartThemeBorderColor, #444);
-    border-bottom-left-radius: 8px;
-    z-index: 3000;
-    display: flex;
+    position: fixed !important;
+    top: 60px !important;
+    right: 12px !important;
+    width: 310px !important;
+    max-height: calc(100vh - 80px) !important;
+    background: var(--SmartThemeBlurTintColor, #1b1e24) !important;
+    border: 1px solid var(--SmartThemeBorderColor, #444) !important;
+    border-radius: 8px !important;
+    z-index: 9999 !important;
+    display: flex !important;
     flex-direction: column;
     padding: 10px;
     gap: 8px;
-    transition: transform 0.2s ease;
-    backdrop-filter: blur(8px);
+    color: var(--SmartThemeBodyColor, #eee) !important;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
 }
 
 .outfit-tracker-drawer.collapsed {
-    transform: translateX(calc(100% - 38px));
+    display: none !important;
 }
 
 .outfit-tracker-header {
