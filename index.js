@@ -9,7 +9,14 @@ let saveDebounceTimer = null;
 /**
  * Ensures chatMetadata has a valid structure for this chat.
  * Structure: {
- *   characters: { [charKey]: { name: string, items: Array<{ id, name, status, notes }> } },
+ *   characters: {
+ *     [charKey]: {
+ *       name: string,
+ *       unclothed: boolean,
+ *       conditionNote: string,
+ *       items: Array<{ id, name, status, notes }>
+ *     }
+ *   },
  *   panelPos: { left: number, top: number } | null,
  *   snapshots: { [msgIndex]: { preState: object, swipes: { [swipeId]: object } } }
  * }
@@ -107,10 +114,21 @@ function ensureCharacterEntry(charKey, charName) {
     if (!state.characters[charKey]) {
         state.characters[charKey] = {
             name: charName,
+            unclothed: false,
+            conditionNote: '',
             items: [],
         };
     } else {
         state.characters[charKey].name = charName;
+        if (typeof state.characters[charKey].unclothed !== 'boolean') {
+            state.characters[charKey].unclothed = false;
+        }
+        if (typeof state.characters[charKey].conditionNote !== 'string') {
+            state.characters[charKey].conditionNote = '';
+        }
+        if (!Array.isArray(state.characters[charKey].items)) {
+            state.characters[charKey].items = [];
+        }
     }
     return state.characters[charKey];
 }
@@ -122,7 +140,6 @@ function getCharacterSourceText(target) {
     const context = SillyTavern.getContext();
 
     if (target.isUser) {
-        // SillyTavern stores active persona description on power_user.persona_description
         const pu = context.powerUserSettings || window.power_user || {};
         const activeAvatar = pu.default_persona || window.user_avatar;
         const fromMap = activeAvatar && pu.persona_descriptions?.[activeAvatar]?.description;
@@ -188,6 +205,10 @@ async function seedOutfitFromDescription() {
                 }))
                 .filter((item) => item.name.length > 0);
 
+            if (charState.items.length > 0) {
+                charState.unclothed = false;
+            }
+
             await persistOutfitState();
             renderUI();
             toastr?.success?.(`Seeded ${charState.items.length} outfit item(s) for ${target.rawName}.`);
@@ -201,7 +222,7 @@ async function seedOutfitFromDescription() {
 }
 
 /**
- * Injects a concise outfit block into the prompt via setExtensionPrompt.
+ * Injects a concise outfit and status block into the prompt via setExtensionPrompt.
  */
 function updatePromptInjection() {
     const context = SillyTavern.getContext();
@@ -221,20 +242,34 @@ function updatePromptInjection() {
 
     for (const { key, name } of activeChars) {
         const entry = state.characters[key];
-        if (!entry || entry.items.length === 0) continue;
+        if (!entry) continue;
 
-        const formatted = entry.items
-            .map((item) => {
-                const status = item.status ? ` [${item.status}]` : '';
-                const notes = item.notes ? ` (${item.notes})` : '';
-                return `${item.name}${status}${notes}`;
-            })
-            .join(', ');
+        const segments = [];
+        const noteText = (entry.conditionNote || '').trim();
 
-        lines.push(`${name}: ${formatted}`);
+        if (entry.unclothed) {
+            segments.push('[unclothed / no clothing]');
+        } else if (entry.items.length > 0) {
+            const formatted = entry.items
+                .map((item) => {
+                    const status = item.status ? ` [${item.status}]` : '';
+                    const notes = item.notes ? ` (${item.notes})` : '';
+                    return `${item.name}${status}${notes}`;
+                })
+                .join(', ');
+            segments.push(formatted);
+        }
+
+        if (noteText.length > 0) {
+            segments.push(`Status: ${noteText}`);
+        }
+
+        if (segments.length > 0) {
+            lines.push(`${name}: ${segments.join(' | ')}`);
+        }
     }
 
-    const block = lines.length > 0 ? `[Current Outfits]\n${lines.join('\n')}` : '';
+    const block = lines.length > 0 ? `[Current Outfits & Status]\n${lines.join('\n')}` : '';
     setExtensionPrompt(
         EXTENSION_NAME,
         block,
@@ -246,8 +281,8 @@ function updatePromptInjection() {
 }
 
 /**
- * Runs a background quiet prompt to extract outfit changes from the latest message,
- * recording swipe-safe snapshots keyed to message index and swipe ID.
+ * Runs a background quiet prompt to extract outfit and physical condition changes
+ * from the latest message, recording swipe-safe snapshots.
  */
 async function scanLatestMessageForChanges(isSwipe = false) {
     if (isScanning) return;
@@ -261,7 +296,6 @@ async function scanLatestMessageForChanges(isSwipe = false) {
     const swipeId = lastMsg.swipe_id ?? 0;
     const state = getOutfitState();
 
-    // Ensure a pre-message baseline snapshot exists for this message index
     if (!state.snapshots[msgIndex]) {
         state.snapshots[msgIndex] = {
             preState: cloneCharactersState(state.characters),
@@ -269,7 +303,6 @@ async function scanLatestMessageForChanges(isSwipe = false) {
         };
     }
 
-    // If switching back to an already-scanned swipe, restore it directly without re-querying LLM
     if (isSwipe && state.snapshots[msgIndex].swipes[swipeId]) {
         state.characters = cloneCharactersState(state.snapshots[msgIndex].swipes[swipeId]);
         await persistOutfitState();
@@ -277,7 +310,6 @@ async function scanLatestMessageForChanges(isSwipe = false) {
         return;
     }
 
-    // Roll back to pre-message baseline before scanning a fresh swipe
     if (isSwipe) {
         state.characters = cloneCharactersState(state.snapshots[msgIndex].preState);
     }
@@ -298,12 +330,20 @@ async function scanLatestMessageForChanges(isSwipe = false) {
     const charState = ensureCharacterEntry(target.key, target.name);
 
     const quietPrompt = [
-        `Analyze the latest roleplay message and update ${target.rawName}'s current clothing/outfit state.`,
-        `Current tracked outfit JSON: ${JSON.stringify(charState.items)}`,
+        `Analyze the latest roleplay message and update ${target.rawName}'s current clothing/outfit state and physical condition note.`,
+        `Current tracked state JSON: ${JSON.stringify({
+            unclothed: charState.unclothed,
+            conditionNote: charState.conditionNote,
+            items: charState.items,
+        })}`,
         `Latest message from ${lastMsg.name}: "${lastMsg.mes}"`,
         `Return ONLY valid JSON matching this exact schema (no markdown fences, no commentary):`,
-        `{"items":[{"name":"string","status":"worn|adjusted|removed","notes":"string"}]}`,
-        `Keep unchanged items intact. Update status/notes or add/remove items ONLY if explicitly indicated in the message.`,
+        `{"unclothed":boolean,"conditionNote":"string","items":[{"name":"string","status":"worn|adjusted|removed","notes":"string"}]}`,
+        `Rules:`,
+        `- Keep unchanged items and conditionNote intact.`,
+        `- Update "conditionNote" for temporary non-clothing physical states (e.g., injuries, cuts, bandages, wet hair, dirt, exhaustion) ONLY if explicitly gained, changed, or healed in the message.`,
+        `- If "unclothed" is currently true, keep "unclothed": true and do NOT invent clothing items unless the message explicitly describes ${target.rawName} putting clothing on.`,
+        `- Set "unclothed": true ONLY if the message explicitly describes ${target.rawName} removing all clothing or being completely unclothed.`,
     ].join('\n');
 
     isScanning = true;
@@ -317,15 +357,23 @@ async function scanLatestMessageForChanges(isSwipe = false) {
         });
 
         const parsed = extractJsonObject(rawResponse);
-        if (parsed && Array.isArray(parsed.items)) {
-            charState.items = parsed.items
-                .map((item) => ({
-                    id: crypto.randomUUID(),
-                    name: String(item.name || '').trim(),
-                    status: String(item.status || 'worn').trim(),
-                    notes: String(item.notes || '').trim(),
-                }))
-                .filter((item) => item.name.length > 0);
+        if (parsed && typeof parsed === 'object') {
+            if (typeof parsed.unclothed === 'boolean') {
+                charState.unclothed = parsed.unclothed;
+            }
+            if (typeof parsed.conditionNote === 'string') {
+                charState.conditionNote = parsed.conditionNote.trim();
+            }
+            if (Array.isArray(parsed.items)) {
+                charState.items = parsed.items
+                    .map((item) => ({
+                        id: crypto.randomUUID(),
+                        name: String(item.name || '').trim(),
+                        status: String(item.status || 'worn').trim(),
+                        notes: String(item.notes || '').trim(),
+                    }))
+                    .filter((item) => item.name.length > 0);
+            }
         }
 
         state.snapshots[msgIndex].swipes[swipeId] = cloneCharactersState(state.characters);
@@ -468,59 +516,98 @@ function renderUI() {
     }
 
     const currentEntry = getOutfitState().characters[selectedCharKey];
-    if (!currentEntry || currentEntry.items.length === 0) {
-        itemsEl.append('<small style="opacity:0.7;">No items tracked yet. Click "+ Add Item", "Seed", or "Sync".</small>');
-        return;
+    if (!currentEntry) return;
+
+    // Per-character status note & unclothed toggle box
+    const statusBox = $('<div class="ot-char-status-box"></div>');
+    const toggleRow = $('<div class="ot-char-status-row"></div>');
+
+    const unclothedLabel = $('<label class="checkbox_label" style="margin:0; cursor:pointer;"></label>');
+    const unclothedCheckbox = $('<input type="checkbox" />')
+        .prop('checked', Boolean(currentEntry.unclothed))
+        .on('change', async (e) => {
+            currentEntry.unclothed = e.target.checked;
+            await persistOutfitState();
+            renderUI();
+        });
+    unclothedLabel.append(unclothedCheckbox, $('<span> Unclothed (no clothing)</span>'));
+    toggleRow.append(unclothedLabel);
+
+    const conditionInput = $('<input type="text" placeholder="Status / physical note (e.g., cut on shoulder, bandage on cheek)" />')
+        .val(currentEntry.conditionNote || '')
+        .on('input', (e) => {
+            currentEntry.conditionNote = e.target.value;
+            schedulePersistOutfitState();
+        })
+        .on('change', async (e) => {
+            currentEntry.conditionNote = e.target.value;
+            await persistOutfitState();
+        });
+
+    statusBox.append(toggleRow, conditionInput);
+    itemsEl.append(statusBox);
+
+    // Clothing items list (dimmed when unclothed is toggled on, preserving items if toggled back off)
+    const clothingListWrapper = $('<div style="display:flex; flex-direction:column; gap:6px;"></div>')
+        .toggleClass('ot-items-dimmed', Boolean(currentEntry.unclothed));
+
+    if (currentEntry.items.length === 0) {
+        const emptyHint = currentEntry.unclothed
+            ? 'Marked as unclothed. Stored clothing items are inactive.'
+            : 'No items tracked yet. Click "+ Add Item", "Seed", or "Sync".';
+        clothingListWrapper.append(`<small style="opacity:0.7;">${emptyHint}</small>`);
+    } else {
+        currentEntry.items.forEach((item, idx) => {
+            const card = $('<div class="ot-item-card"></div>');
+            const topRow = $('<div class="ot-item-row"></div>');
+
+            const nameInput = $('<input type="text" placeholder="Item (e.g., Leather jacket)" />')
+                .val(item.name)
+                .on('input', (e) => {
+                    item.name = e.target.value;
+                    schedulePersistOutfitState();
+                })
+                .on('change', async (e) => {
+                    item.name = e.target.value;
+                    await persistOutfitState();
+                });
+
+            const statusInput = $('<input type="text" style="max-width:85px;" placeholder="Status" />')
+                .val(item.status)
+                .on('input', (e) => {
+                    item.status = e.target.value;
+                    schedulePersistOutfitState();
+                })
+                .on('change', async (e) => {
+                    item.status = e.target.value;
+                    await persistOutfitState();
+                });
+
+            const delBtn = $('<button class="menu_button" title="Remove item"><i class="fa-solid fa-trash"></i></button>')
+                .on('click', async () => {
+                    currentEntry.items.splice(idx, 1);
+                    await persistOutfitState();
+                    renderUI();
+                });
+
+            const notesInput = $('<input type="text" class="ot-notes" placeholder="Notes (e.g., unbuttoned, mud on hem)" />')
+                .val(item.notes)
+                .on('input', (e) => {
+                    item.notes = e.target.value;
+                    schedulePersistOutfitState();
+                })
+                .on('change', async (e) => {
+                    item.notes = e.target.value;
+                    await persistOutfitState();
+                });
+
+            topRow.append(nameInput, statusInput, delBtn);
+            card.append(topRow, notesInput);
+            clothingListWrapper.append(card);
+        });
     }
 
-    currentEntry.items.forEach((item, idx) => {
-        const card = $('<div class="ot-item-card"></div>');
-        const topRow = $('<div class="ot-item-row"></div>');
-
-        const nameInput = $('<input type="text" placeholder="Item (e.g., Leather jacket)" />')
-            .val(item.name)
-            .on('input', (e) => {
-                item.name = e.target.value;
-                schedulePersistOutfitState();
-            })
-            .on('change', async (e) => {
-                item.name = e.target.value;
-                await persistOutfitState();
-            });
-
-        const statusInput = $('<input type="text" style="max-width:85px;" placeholder="Status" />')
-            .val(item.status)
-            .on('input', (e) => {
-                item.status = e.target.value;
-                schedulePersistOutfitState();
-            })
-            .on('change', async (e) => {
-                item.status = e.target.value;
-                await persistOutfitState();
-            });
-
-        const delBtn = $('<button class="menu_button" title="Remove item"><i class="fa-solid fa-trash"></i></button>')
-            .on('click', async () => {
-                currentEntry.items.splice(idx, 1);
-                await persistOutfitState();
-                renderUI();
-            });
-
-        const notesInput = $('<input type="text" class="ot-notes" placeholder="Notes (e.g., unbuttoned, mud on hem)" />')
-            .val(item.notes)
-            .on('input', (e) => {
-                item.notes = e.target.value;
-                schedulePersistOutfitState();
-            })
-            .on('change', async (e) => {
-                item.notes = e.target.value;
-                await persistOutfitState();
-            });
-
-        topRow.append(nameInput, statusInput, delBtn);
-        card.append(topRow, notesInput);
-        itemsEl.append(card);
-    });
+    itemsEl.append(clothingListWrapper);
 }
 
 const SIDEBAR_HTML = `
@@ -598,6 +685,7 @@ jQuery(async () => {
     $('#ot-add-item-btn').on('click', async () => {
         if (!selectedCharKey) return;
         const entry = getOutfitState().characters[selectedCharKey];
+        entry.unclothed = false;
         entry.items.push({
             id: crypto.randomUUID(),
             name: 'New item',
