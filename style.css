@@ -3,7 +3,7 @@
     top: 60px;
     right: 12px;
     left: auto;
-    width: 310px !important;
+    width: 330px !important;
     max-height: calc(100vh - 80px) !important;
     background: var(--SmartThemeBlurTintColor, #1b1e24) !important;
     border: 1px solid var(--SmartThemeBorderColor, #444) !important;
@@ -41,8 +41,10 @@
 
 .outfit-tracker-options {
     display: flex;
+    flex-wrap: wrap;
     justify-content: space-between;
-    font-size: 0.85em;
+    gap: 4px 8px;
+    font-size: 0.82em;
 }
 
 .outfit-tracker-tabs {
@@ -68,43 +70,12 @@
     background: var(--SmartThemeQuoteColor, #4a6fa5);
 }
 
-.ot-items-container {
+.outfit-tracker-items {
     overflow-y: auto;
     display: flex;
     flex-direction: column;
     gap: 6px;
     max-height: 55vh;
-}
-
-.ot-item-card {
-    background: rgba(0, 0, 0, 0.25);
-    border: 1px solid var(--SmartThemeBorderColor, #444);
-    border-radius: 6px;
-    padding: 6px;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-}
-
-.ot-item-row {
-    display: flex;
-    gap: 4px;
-    align-items: center;
-}
-
-.ot-item-card input {
-    background: rgba(0, 0, 0, 0.3);
-    border: 1px solid var(--SmartThemeBorderColor, #444);
-    color: inherit;
-    border-radius: 4px;
-    padding: 3px 6px;
-    font-size: 0.9em;
-    width: 100%;
-}
-
-.ot-item-card input.ot-notes {
-    font-size: 0.8em;
-    opacity: 0.85;
 }
 
 .ot-char-status-box {
@@ -135,7 +106,134 @@
     width: 100%;
 }
 
-.ot-items-dimmed {
-    opacity: 0.45;
-    pointer-events: none;
+.ot-item-card {
+    background: rgba(0, 0, 0, 0.25);
+    border: 1px solid var(--SmartThemeBorderColor, #444);
+    border-radius: 6px;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.ot-item-card.ot-item-inactive {
+    opacity: 0.42;
+}
+
+.ot-item-row {
+    display: flex;
+    gap: 4px;
+    align-items: center;
+}
+
+.ot-item-card input[type="text"],
+.ot-item-card select {
+    background: rgba(0, 0, 0, 0.35);
+    border: 1px solid var(--SmartThemeBorderColor, #444);
+    color: inherit;
+    border-radius: 4px;
+    padding: 3px 5px;
+    font-size: 0.88em;
+}
+
+.ot-item-card input.ot-name-input {
+    flex: 1;
+    min-width: 0;
+}
+
+.ot-item-card select.ot-status-select {
+    max-width: 96px;
+    flex-shrink: 0;
+}
+
+.ot-item-card input.ot-custom-status {
+    width: 100%;
+    font-size: 0.82em;
+}
+
+.ot-item-card input.ot-notes {
+    font-size: 0.8em;
+    opacity: 0.88;
+    width: 100%;
+}
+
+.ot-acc-btn {
+    padding: 3px 6px !important;
+    font-size: 0.8em !important;
+    opacity: 0.55;
+    flex-shrink: 0;
+}
+
+.ot-acc-btn.active {
+    opacity: 1;
+    background: var(--SmartThemeQuoteColor, #4a6fa5) !important;
+}
+
+/* Extensions Settings Drawer Styling */
+.ot-settings-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 6px;
+}
+
+.ot-settings-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+}
+
+.ot-settings-field {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 0.85em;
+}
+
+.ot-status-chip-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin: 4px 0;
+}
+
+.ot-status-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid var(--SmartThemeBorderColor, #444);
+    font-size: 0.82em;
+}
+
+.ot-status-chip button {
+    background: none;
+    border: none;
+    color: inherit;
+    cursor: pointer;
+    padding: 0 2px;
+    opacity: 0.75;
+}
+
+.ot-status-chip button:hover {
+    opacity: 1;
+}
+
+.ot-preset-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    padding: 4px 6px;
+    border-radius: 4px;
+    background: rgba(0, 0, 0, 0.2);
+    border: 1px solid var(--SmartThemeBorderColor, #444);
+    font-size: 0.85em;
+}
+
+.ot-preset-actions {
+    display: flex;
+    gap: 3px;
 }
