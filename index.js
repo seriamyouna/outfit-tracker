@@ -1,25 +1,65 @@
 const EXTENSION_NAME = 'outfit-tracker';
 const METADATA_KEY = 'outfit_tracker_v1';
 const USER_CHAR_KEY = '__user__';
+const CUSTOM_STATUS_VALUE = '__custom__';
+
+const DEFAULT_SETTINGS = {
+    autoSyncAI: true,
+    autoSyncUser: false,
+    injectPrompt: true,
+    sidebarCollapsed: false,
+    injectionPosition: 1, // 1 = IN_CHAT, 0 = BEFORE_PROMPT (AFTER_MAIN), 2 = BEFORE_MAIN
+    injectionDepth: 1,
+    injectionRole: 0, // 0 = SYSTEM, 1 = USER, 2 = ASSISTANT
+    promptHeader: '[Current Outfits & Status]',
+    unclothedText: '[unclothed / no clothing]',
+    statusPrefix: 'Status:',
+    statusPresets: ['worn', 'adjusted', 'removed', 'damaged'],
+    // Keyed by character avatar filename or '__user__'
+    // { [charKey]: { defaultPresetId: string | null, presets: Array<{ id, name, items }> } }
+    characterPresets: {},
+};
 
 let selectedCharKey = null;
+let selectedPresetCharKey = null;
 let isScanning = false;
 let saveDebounceTimer = null;
 
 /**
+ * Loads and normalizes global extension settings stored in SillyTavern's extensionSettings.
+ */
+function getSettings() {
+    const context = SillyTavern.getContext();
+    if (!context.extensionSettings[EXTENSION_NAME]) {
+        context.extensionSettings[EXTENSION_NAME] = structuredClone(DEFAULT_SETTINGS);
+    }
+    const settings = context.extensionSettings[EXTENSION_NAME];
+
+    for (const [key, defaultVal] of Object.entries(DEFAULT_SETTINGS)) {
+        if (settings[key] === undefined) {
+            settings[key] = structuredClone(defaultVal);
+        }
+    }
+    if (!Array.isArray(settings.statusPresets) || settings.statusPresets.length === 0) {
+        settings.statusPresets = [...DEFAULT_SETTINGS.statusPresets];
+    }
+    if (!settings.characterPresets || typeof settings.characterPresets !== 'object') {
+        settings.characterPresets = {};
+    }
+    return settings;
+}
+
+function saveSettings() {
+    const context = SillyTavern.getContext();
+    if (typeof context.saveSettingsDebounced === 'function') {
+        context.saveSettingsDebounced();
+    } else if (typeof window.saveSettingsDebounced === 'function') {
+        window.saveSettingsDebounced();
+    }
+}
+
+/**
  * Ensures chatMetadata has a valid structure for this chat.
- * Structure: {
- *   characters: {
- *     [charKey]: {
- *       name: string,
- *       unclothed: boolean,
- *       conditionNote: string,
- *       items: Array<{ id, name, status, notes }>
- *     }
- *   },
- *   panelPos: { left: number, top: number } | null,
- *   snapshots: { [msgIndex]: { preState: object, swipes: { [swipeId]: object } } }
- * }
  */
 function getOutfitState() {
     const { chatMetadata } = SillyTavern.getContext();
@@ -39,7 +79,6 @@ function cloneCharactersState(charactersObj) {
 async function persistOutfitState() {
     const context = SillyTavern.getContext();
 
-    // Keep current swipe snapshot in sync with manual edits
     if (Array.isArray(context.chat) && context.chat.length > 0) {
         const lastIdx = context.chat.length - 1;
         const lastMsg = context.chat[lastIdx];
@@ -109,14 +148,36 @@ function getActiveCharacters() {
     return active;
 }
 
+/**
+ * Returns or creates a character's entry in chatMetadata.
+ * If newly created for this chat and a default preset exists for that character/Persona,
+ * automatically applies the default preset.
+ */
 function ensureCharacterEntry(charKey, charName) {
     const state = getOutfitState();
     if (!state.characters[charKey]) {
+        const settings = getSettings();
+        const charPresetBucket = settings.characterPresets[charKey];
+        let initialItems = [];
+
+        if (charPresetBucket?.defaultPresetId && Array.isArray(charPresetBucket.presets)) {
+            const defPreset = charPresetBucket.presets.find((p) => p.id === charPresetBucket.defaultPresetId);
+            if (defPreset && Array.isArray(defPreset.items)) {
+                initialItems = defPreset.items.map((item) => ({
+                    id: crypto.randomUUID(),
+                    name: String(item.name || '').trim(),
+                    status: String(item.status || 'worn').trim(),
+                    notes: String(item.notes || '').trim(),
+                    isAccessory: Boolean(item.isAccessory),
+                }));
+            }
+        }
+
         state.characters[charKey] = {
             name: charName,
             unclothed: false,
             conditionNote: '',
-            items: [],
+            items: initialItems,
         };
     } else {
         state.characters[charKey].name = charName;
@@ -129,13 +190,15 @@ function ensureCharacterEntry(charKey, charName) {
         if (!Array.isArray(state.characters[charKey].items)) {
             state.characters[charKey].items = [];
         }
+        for (const item of state.characters[charKey].items) {
+            if (typeof item.isAccessory !== 'boolean') {
+                item.isAccessory = false;
+            }
+        }
     }
     return state.characters[charKey];
 }
 
-/**
- * Retrieves descriptive text for either an AI character card or the active user Persona.
- */
 function getCharacterSourceText(target) {
     const context = SillyTavern.getContext();
 
@@ -158,9 +221,6 @@ function getCharacterSourceText(target) {
     return parts.join('\n\n').trim();
 }
 
-/**
- * Seeds the currently selected character or Persona's outfit from their card/persona description.
- */
 async function seedOutfitFromDescription() {
     if (isScanning || !selectedCharKey) return;
     const context = SillyTavern.getContext();
@@ -180,8 +240,9 @@ async function seedOutfitFromDescription() {
         `Extract ${target.rawName}'s initial/default worn clothing, armor, and notable accessories from the profile text below.`,
         `Profile text:\n"""\n${sourceText.slice(0, 3500)}\n"""`,
         `Return ONLY valid JSON matching this exact schema (no markdown fences, no commentary):`,
-        `{"items":[{"name":"string","status":"worn","notes":"string"}]}`,
-        `Include specific details (color, style, condition, how it is worn) in "notes" if mentioned. If no clothing is mentioned, return {"items":[]}.`,
+        `{"items":[{"name":"string","status":"worn","notes":"string","isAccessory":boolean}]}`,
+        `Mark eyewear, jewelry, hairpins, watches, or small worn accessories with "isAccessory": true, and garments/armor/footwear with "isAccessory": false.`,
+        `Include specific details (color, style, condition) in "notes" if mentioned. If no clothing is mentioned, return {"items":[]}.`,
     ].join('\n');
 
     isScanning = true;
@@ -202,10 +263,11 @@ async function seedOutfitFromDescription() {
                     name: String(item.name || '').trim(),
                     status: String(item.status || 'worn').trim(),
                     notes: String(item.notes || '').trim(),
+                    isAccessory: Boolean(item.isAccessory),
                 }))
                 .filter((item) => item.name.length > 0);
 
-            if (charState.items.length > 0) {
+            if (charState.items.some((i) => !i.isAccessory)) {
                 charState.unclothed = false;
             }
 
@@ -222,23 +284,30 @@ async function seedOutfitFromDescription() {
 }
 
 /**
- * Injects a concise outfit and status block into the prompt via setExtensionPrompt.
+ * Formats and injects active outfits, accessories, unclothed states, and physical condition notes
+ * using the configured injection position, depth, role, and custom text templates.
  */
 function updatePromptInjection() {
     const context = SillyTavern.getContext();
-    const { setExtensionPrompt, extension_prompt_types, extension_prompt_roles } = context;
-    const shouldInject = $('#ot-inject-prompt').prop('checked');
-    const promptType = extension_prompt_types?.IN_CHAT ?? 1;
-    const promptRole = extension_prompt_roles?.SYSTEM ?? 0;
+    const { setExtensionPrompt } = context;
+    const settings = getSettings();
 
-    if (!shouldInject) {
-        setExtensionPrompt(EXTENSION_NAME, '', promptType, 1);
+    const position = Number(settings.injectionPosition ?? 1);
+    const depth = Math.max(0, Number(settings.injectionDepth ?? 1));
+    const role = Number(settings.injectionRole ?? 0);
+
+    if (!settings.injectPrompt) {
+        setExtensionPrompt(EXTENSION_NAME, '', position, depth, false, role);
         return;
     }
 
     const activeChars = getActiveCharacters();
     const state = getOutfitState();
     const lines = [];
+
+    const unclothedLabel = (settings.unclothedText || '[unclothed / no clothing]').trim();
+    const statusPrefix = (settings.statusPrefix || 'Status:').trim();
+    const headerText = (settings.promptHeader || '[Current Outfits & Status]').trim();
 
     for (const { key, name } of activeChars) {
         const entry = state.characters[key];
@@ -247,21 +316,28 @@ function updatePromptInjection() {
         const segments = [];
         const noteText = (entry.conditionNote || '').trim();
 
-        if (entry.unclothed) {
-            segments.push('[unclothed / no clothing]');
-        } else if (entry.items.length > 0) {
-            const formatted = entry.items
+        const formatItems = (list) =>
+            list
                 .map((item) => {
                     const status = item.status ? ` [${item.status}]` : '';
                     const notes = item.notes ? ` (${item.notes})` : '';
                     return `${item.name}${status}${notes}`;
                 })
                 .join(', ');
-            segments.push(formatted);
+
+        if (entry.unclothed) {
+            const activeAccessories = entry.items.filter((i) => i.isAccessory);
+            if (activeAccessories.length > 0) {
+                segments.push(`${unclothedLabel}, ${formatItems(activeAccessories)}`);
+            } else {
+                segments.push(unclothedLabel);
+            }
+        } else if (entry.items.length > 0) {
+            segments.push(formatItems(entry.items));
         }
 
         if (noteText.length > 0) {
-            segments.push(`Status: ${noteText}`);
+            segments.push(statusPrefix ? `${statusPrefix} ${noteText}` : noteText);
         }
 
         if (segments.length > 0) {
@@ -269,20 +345,22 @@ function updatePromptInjection() {
         }
     }
 
-    const block = lines.length > 0 ? `[Current Outfits & Status]\n${lines.join('\n')}` : '';
+    const block = lines.length > 0
+        ? (headerText ? `${headerText}\n${lines.join('\n')}` : lines.join('\n'))
+        : '';
+
     setExtensionPrompt(
         EXTENSION_NAME,
         block,
-        promptType,
-        1,
+        position,
+        depth,
         false,
-        promptRole,
+        role,
     );
 }
 
 /**
- * Runs a background quiet prompt to extract outfit and physical condition changes
- * from the latest message, recording swipe-safe snapshots.
+ * Scans the latest message for outfit and physical status updates.
  */
 async function scanLatestMessageForChanges(isSwipe = false) {
     if (isScanning) return;
@@ -295,6 +373,7 @@ async function scanLatestMessageForChanges(isSwipe = false) {
 
     const swipeId = lastMsg.swipe_id ?? 0;
     const state = getOutfitState();
+    const settings = getSettings();
 
     if (!state.snapshots[msgIndex]) {
         state.snapshots[msgIndex] = {
@@ -328,6 +407,7 @@ async function scanLatestMessageForChanges(isSwipe = false) {
     }
 
     const charState = ensureCharacterEntry(target.key, target.name);
+    const allowedStatuses = settings.statusPresets.join('|');
 
     const quietPrompt = [
         `Analyze the latest roleplay message and update ${target.rawName}'s current clothing/outfit state and physical condition note.`,
@@ -338,11 +418,11 @@ async function scanLatestMessageForChanges(isSwipe = false) {
         })}`,
         `Latest message from ${lastMsg.name}: "${lastMsg.mes}"`,
         `Return ONLY valid JSON matching this exact schema (no markdown fences, no commentary):`,
-        `{"unclothed":boolean,"conditionNote":"string","items":[{"name":"string","status":"worn|adjusted|removed","notes":"string"}]}`,
+        `{"unclothed":boolean,"conditionNote":"string","items":[{"name":"string","status":"${allowedStatuses}","notes":"string","isAccessory":boolean}]}`,
         `Rules:`,
-        `- Keep unchanged items and conditionNote intact.`,
+        `- Preserve existing items, "isAccessory" flags, and "conditionNote" unless explicitly changed in the message.`,
         `- Update "conditionNote" for temporary non-clothing physical states (e.g., injuries, cuts, bandages, wet hair, dirt, exhaustion) ONLY if explicitly gained, changed, or healed in the message.`,
-        `- If "unclothed" is currently true, keep "unclothed": true and do NOT invent clothing items unless the message explicitly describes ${target.rawName} putting clothing on.`,
+        `- If "unclothed" is currently true, keep "unclothed": true and do NOT invent clothing items unless the message explicitly describes ${target.rawName} putting clothing on. Accessories ("isAccessory": true) stay worn even when unclothed unless explicitly removed.`,
         `- Set "unclothed": true ONLY if the message explicitly describes ${target.rawName} removing all clothing or being completely unclothed.`,
     ].join('\n');
 
@@ -369,8 +449,9 @@ async function scanLatestMessageForChanges(isSwipe = false) {
                     .map((item) => ({
                         id: crypto.randomUUID(),
                         name: String(item.name || '').trim(),
-                        status: String(item.status || 'worn').trim(),
+                        status: String(item.status || settings.statusPresets[0] || 'worn').trim(),
                         notes: String(item.notes || '').trim(),
+                        isAccessory: Boolean(item.isAccessory),
                     }))
                     .filter((item) => item.name.length > 0);
             }
@@ -387,9 +468,6 @@ async function scanLatestMessageForChanges(isSwipe = false) {
     }
 }
 
-/**
- * Safely extracts the first JSON object from LLM text output.
- */
 function extractJsonObject(text) {
     if (!text) return null;
     const cleaned = text.replace(/```json|```/gi, '').trim();
@@ -404,9 +482,6 @@ function extractJsonObject(text) {
     }
 }
 
-/**
- * Applies saved panel position from chatMetadata, or resets to default top-right.
- */
 function applySavedPanelPosition() {
     const state = getOutfitState();
     const panel = $('#outfit-tracker-sidebar')[0];
@@ -428,9 +503,6 @@ function applySavedPanelPosition() {
     }
 }
 
-/**
- * Enables dragging the sidebar via its header bar and saves position on release.
- */
 function initDragBehavior() {
     const panel = document.getElementById('outfit-tracker-sidebar');
     const header = panel?.querySelector('.outfit-tracker-header');
@@ -487,12 +559,20 @@ function initDragBehavior() {
     header.addEventListener('pointercancel', finishDrag);
 }
 
+/**
+ * Renders the floating sidebar UI (tabs, status box, and item cards with status presets & accessory flags).
+ */
 function renderUI() {
+    const settings = getSettings();
     const activeChars = getActiveCharacters();
     const tabsEl = $('#ot-character-tabs');
     const itemsEl = $('#ot-items-container');
     tabsEl.empty();
     itemsEl.empty();
+
+    $('#ot-auto-scan').prop('checked', Boolean(settings.autoSyncAI));
+    $('#ot-auto-scan-user').prop('checked', Boolean(settings.autoSyncUser));
+    $('#ot-inject-prompt').prop('checked', Boolean(settings.injectPrompt));
 
     if (activeChars.length === 0) {
         itemsEl.append('<small style="opacity:0.7;">Open a character or group chat to track outfits.</small>');
@@ -530,10 +610,10 @@ function renderUI() {
             await persistOutfitState();
             renderUI();
         });
-    unclothedLabel.append(unclothedCheckbox, $('<span> Unclothed (no clothing)</span>'));
+    unclothedLabel.append(unclothedCheckbox, $('<span> Unclothed (keeps accessories)</span>'));
     toggleRow.append(unclothedLabel);
 
-    const conditionInput = $('<input type="text" placeholder="Status / physical note (e.g., cut on shoulder, bandage on cheek)" />')
+    const conditionInput = $('<input type="text" placeholder="Status / physical note (e.g., cut on shoulder, bandage)" />')
         .val(currentEntry.conditionNote || '')
         .on('input', (e) => {
             currentEntry.conditionNote = e.target.value;
@@ -547,21 +627,19 @@ function renderUI() {
     statusBox.append(toggleRow, conditionInput);
     itemsEl.append(statusBox);
 
-    // Clothing items list (dimmed when unclothed is toggled on, preserving items if toggled back off)
-    const clothingListWrapper = $('<div style="display:flex; flex-direction:column; gap:6px;"></div>')
-        .toggleClass('ot-items-dimmed', Boolean(currentEntry.unclothed));
+    const clothingListWrapper = $('<div style="display:flex; flex-direction:column; gap:6px;"></div>');
 
     if (currentEntry.items.length === 0) {
-        const emptyHint = currentEntry.unclothed
-            ? 'Marked as unclothed. Stored clothing items are inactive.'
-            : 'No items tracked yet. Click "+ Add Item", "Seed", or "Sync".';
-        clothingListWrapper.append(`<small style="opacity:0.7;">${emptyHint}</small>`);
+        clothingListWrapper.append('<small style="opacity:0.7;">No items tracked yet. Click "+ Add Item", "Seed", or "Sync".</small>');
     } else {
+        const statusOptions = settings.statusPresets;
+
         currentEntry.items.forEach((item, idx) => {
-            const card = $('<div class="ot-item-card"></div>');
+            const isDimmed = Boolean(currentEntry.unclothed) && !item.isAccessory;
+            const card = $('<div class="ot-item-card"></div>').toggleClass('ot-item-inactive', isDimmed);
             const topRow = $('<div class="ot-item-row"></div>');
 
-            const nameInput = $('<input type="text" placeholder="Item (e.g., Leather jacket)" />')
+            const nameInput = $('<input type="text" class="ot-name-input" placeholder="Item (e.g., Leather jacket)" />')
                 .val(item.name)
                 .on('input', (e) => {
                     item.name = e.target.value;
@@ -572,8 +650,18 @@ function renderUI() {
                     await persistOutfitState();
                 });
 
-            const statusInput = $('<input type="text" style="max-width:85px;" placeholder="Status" />')
-                .val(item.status)
+            // Status preset dropdown + Custom option
+            const isPresetValue = statusOptions.includes(item.status);
+            const statusSelect = $('<select class="ot-status-select" title="Item status"></select>');
+            for (const preset of statusOptions) {
+                statusSelect.append($('<option></option>').val(preset).text(preset));
+            }
+            statusSelect.append($('<option></option>').val(CUSTOM_STATUS_VALUE).text('Custom...'));
+            statusSelect.val(isPresetValue ? item.status : CUSTOM_STATUS_VALUE);
+
+            const customStatusInput = $('<input type="text" class="ot-custom-status" placeholder="Custom status..." />')
+                .val(isPresetValue ? '' : item.status)
+                .toggle(!isPresetValue)
                 .on('input', (e) => {
                     item.status = e.target.value;
                     schedulePersistOutfitState();
@@ -583,6 +671,29 @@ function renderUI() {
                     await persistOutfitState();
                 });
 
+            statusSelect.on('change', async (e) => {
+                const chosen = e.target.value;
+                if (chosen === CUSTOM_STATUS_VALUE) {
+                    customStatusInput.show().focus();
+                    if (statusOptions.includes(item.status)) {
+                        item.status = '';
+                    }
+                } else {
+                    customStatusInput.hide();
+                    item.status = chosen;
+                    await persistOutfitState();
+                }
+            });
+
+            // Accessory toggle button
+            const accBtn = $('<button class="menu_button ot-acc-btn" title="Accessory (stays active when Unclothed is checked)"><i class="fa-solid fa-glasses"></i></button>')
+                .toggleClass('active', Boolean(item.isAccessory))
+                .on('click', async () => {
+                    item.isAccessory = !item.isAccessory;
+                    await persistOutfitState();
+                    renderUI();
+                });
+
             const delBtn = $('<button class="menu_button" title="Remove item"><i class="fa-solid fa-trash"></i></button>')
                 .on('click', async () => {
                     currentEntry.items.splice(idx, 1);
@@ -590,7 +701,7 @@ function renderUI() {
                     renderUI();
                 });
 
-            const notesInput = $('<input type="text" class="ot-notes" placeholder="Notes (e.g., unbuttoned, mud on hem)" />')
+            const notesInput = $('<input type="text" class="ot-notes" placeholder="Notes (e.g., unbuttoned, frayed hem)" />')
                 .val(item.notes)
                 .on('input', (e) => {
                     item.notes = e.target.value;
@@ -601,13 +712,139 @@ function renderUI() {
                     await persistOutfitState();
                 });
 
-            topRow.append(nameInput, statusInput, delBtn);
-            card.append(topRow, notesInput);
+            topRow.append(nameInput, statusSelect, accBtn, delBtn);
+            card.append(topRow, customStatusInput, notesInput);
             clothingListWrapper.append(card);
         });
     }
 
     itemsEl.append(clothingListWrapper);
+}
+
+/**
+ * Renders the Extensions menu settings drawer, status list editor, and Character Outfit Presets sub-drawer.
+ */
+function renderSettingsDrawer() {
+    const settings = getSettings();
+
+    // Populate injection settings
+    $('#ot-set-position').val(String(settings.injectionPosition));
+    $('#ot-set-depth').val(settings.injectionDepth);
+    $('#ot-set-role').val(String(settings.injectionRole));
+    $('#ot-set-header').val(settings.promptHeader);
+    $('#ot-set-unclothed').val(settings.unclothedText);
+    $('#ot-set-status-prefix').val(settings.statusPrefix);
+
+    // Render customizable status preset chips
+    const chipContainer = $('#ot-status-chips');
+    chipContainer.empty();
+    settings.statusPresets.forEach((statusVal, idx) => {
+        const chip = $('<span class="ot-status-chip"></span>');
+        chip.append($('<span></span>').text(statusVal));
+        if (settings.statusPresets.length > 1) {
+            const removeBtn = $('<button type="button" title="Remove status">&times;</button>').on('click', () => {
+                settings.statusPresets.splice(idx, 1);
+                saveSettings();
+                renderSettingsDrawer();
+                renderUI();
+            });
+            chip.append(removeBtn);
+        }
+        chipContainer.append(chip);
+    });
+
+    // Populate Character / Persona selector for recurring presets
+    const activeChars = getActiveCharacters();
+    const charSelect = $('#ot-preset-char-select');
+    charSelect.empty();
+
+    if (activeChars.length === 0) {
+        charSelect.append('<option value="">Open a chat to configure presets</option>');
+        $('#ot-preset-list').empty();
+        return;
+    }
+
+    for (const c of activeChars) {
+        charSelect.append($('<option></option>').val(c.key).text(c.name));
+    }
+
+    if (!selectedPresetCharKey || !activeChars.some((c) => c.key === selectedPresetCharKey)) {
+        selectedPresetCharKey = activeChars[0].key;
+    }
+    charSelect.val(selectedPresetCharKey);
+
+    renderCharacterPresetList();
+}
+
+function renderCharacterPresetList() {
+    const settings = getSettings();
+    const listEl = $('#ot-preset-list');
+    listEl.empty();
+
+    if (!selectedPresetCharKey) return;
+    if (!settings.characterPresets[selectedPresetCharKey]) {
+        settings.characterPresets[selectedPresetCharKey] = { defaultPresetId: null, presets: [] };
+    }
+
+    const bucket = settings.characterPresets[selectedPresetCharKey];
+    if (bucket.presets.length === 0) {
+        listEl.append('<small style="opacity:0.7;">No saved presets for this character yet.</small>');
+        return;
+    }
+
+    bucket.presets.forEach((preset, idx) => {
+        const isDefault = bucket.defaultPresetId === preset.id;
+        const row = $('<div class="ot-preset-row"></div>');
+        const label = $('<span></span>').html(
+            `${isDefault ? '<i class="fa-solid fa-star" style="color:#f0b429;" title="Default for new chats"></i> ' : ''}<b>${$('<div>').text(preset.name).html()}</b> <small style="opacity:0.75;">(${preset.items.length} items)</small>`,
+        );
+
+        const actions = $('<div class="ot-preset-actions"></div>');
+
+        const defaultBtn = $('<button class="menu_button" title="Set / unset as Default for new chats"><i class="fa-solid fa-star"></i></button>')
+            .css('opacity', isDefault ? '1' : '0.45')
+            .on('click', () => {
+                bucket.defaultPresetId = isDefault ? null : preset.id;
+                saveSettings();
+                renderCharacterPresetList();
+            });
+
+        const applyBtn = $('<button class="menu_button" title="Apply preset to current chat">Load</button>')
+            .on('click', async () => {
+                const activeChars = getActiveCharacters();
+                const target = activeChars.find((c) => c.key === selectedPresetCharKey);
+                if (!target) return;
+                const entry = ensureCharacterEntry(target.key, target.name);
+                entry.items = preset.items.map((item) => ({
+                    id: crypto.randomUUID(),
+                    name: item.name,
+                    status: item.status,
+                    notes: item.notes,
+                    isAccessory: Boolean(item.isAccessory),
+                }));
+                if (entry.items.some((i) => !i.isAccessory)) {
+                    entry.unclothed = false;
+                }
+                selectedCharKey = target.key;
+                await persistOutfitState();
+                renderUI();
+                toastr?.success?.(`Loaded preset "${preset.name}".`);
+            });
+
+        const delBtn = $('<button class="menu_button" title="Delete preset"><i class="fa-solid fa-trash"></i></button>')
+            .on('click', () => {
+                if (bucket.defaultPresetId === preset.id) {
+                    bucket.defaultPresetId = null;
+                }
+                bucket.presets.splice(idx, 1);
+                saveSettings();
+                renderCharacterPresetList();
+            });
+
+        actions.append(defaultBtn, applyBtn, delBtn);
+        row.append(label, actions);
+        listEl.append(row);
+    });
 }
 
 const SIDEBAR_HTML = `
@@ -628,13 +865,17 @@ const SIDEBAR_HTML = `
     </div>
 
     <div class="outfit-tracker-options">
-        <label class="checkbox_label">
+        <label class="checkbox_label" style="margin:0;">
             <input type="checkbox" id="ot-auto-scan" checked />
-            <span>Auto-sync on AI reply</span>
+            <span>Auto-sync AI</span>
         </label>
-        <label class="checkbox_label">
+        <label class="checkbox_label" style="margin:0;">
+            <input type="checkbox" id="ot-auto-scan-user" />
+            <span>Auto-sync user</span>
+        </label>
+        <label class="checkbox_label" style="margin:0;">
             <input type="checkbox" id="ot-inject-prompt" checked />
-            <span>Inject into prompt</span>
+            <span>Inject</span>
         </label>
     </div>
 
@@ -649,30 +890,107 @@ const SIDEBAR_HTML = `
 </div>
 `;
 
+const SETTINGS_DRAWER_HTML = `
+<div id="outfit-tracker-drawer-settings" class="inline-drawer">
+    <div class="inline-drawer-toggle inline-drawer-header">
+        <b>Outfit Tracker</b>
+        <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+    </div>
+    <div class="inline-drawer-content">
+        <button id="ot-show-sidebar-btn" class="menu_button" style="width: 100%; white-space: normal;">
+            Show / Hide Floating Sidebar
+        </button>
+
+        <div class="ot-settings-section">
+            <hr />
+            <b>Prompt Injection Settings</b>
+            <div class="ot-settings-grid">
+                <div class="ot-settings-field">
+                    <label for="ot-set-position">Position</label>
+                    <select id="ot-set-position" class="text_pole">
+                        <option value="1">In-chat @ Depth</option>
+                        <option value="2">Before Main Prompt</option>
+                        <option value="0">After Main Prompt</option>
+                    </select>
+                </div>
+                <div class="ot-settings-field">
+                    <label for="ot-set-depth">In-chat Depth</label>
+                    <input id="ot-set-depth" type="number" min="0" max="999" class="text_pole" />
+                </div>
+            </div>
+            <div class="ot-settings-field">
+                <label for="ot-set-role">Injection Role</label>
+                <select id="ot-set-role" class="text_pole">
+                    <option value="0">System</option>
+                    <option value="1">User</option>
+                    <option value="2">Assistant</option>
+                </select>
+            </div>
+            <div class="ot-settings-field">
+                <label for="ot-set-header">Injected Block Header</label>
+                <input id="ot-set-header" type="text" class="text_pole" placeholder="[Current Outfits & Status]" />
+            </div>
+            <div class="ot-settings-field">
+                <label for="ot-set-unclothed">Unclothed Toggle Text</label>
+                <input id="ot-set-unclothed" type="text" class="text_pole" placeholder="[unclothed / no clothing]" />
+            </div>
+            <div class="ot-settings-field">
+                <label for="ot-set-status-prefix">Physical Status Prefix</label>
+                <input id="ot-set-status-prefix" type="text" class="text_pole" placeholder="Status:" />
+            </div>
+        </div>
+
+        <div class="ot-settings-section">
+            <hr />
+            <b>Item Status Presets</b>
+            <div id="ot-status-chips" class="ot-status-chip-list"></div>
+            <div style="display:flex; gap:4px;">
+                <input id="ot-new-status-input" type="text" class="text_pole" placeholder="Add status (e.g., torn, soaked)" />
+                <button id="ot-add-status-btn" class="menu_button" style="white-space:nowrap;">Add</button>
+            </div>
+        </div>
+
+        <div class="ot-settings-section">
+            <hr />
+            <div class="inline-drawer">
+                <div class="inline-drawer-toggle inline-drawer-header">
+                    <b>Character Outfit Presets</b>
+                    <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+                </div>
+                <div class="inline-drawer-content" style="display:flex; flex-direction:column; gap:6px; padding-top:6px;">
+                    <select id="ot-preset-char-select" class="text_pole"></select>
+                    <div style="display:flex; gap:4px;">
+                        <input id="ot-new-preset-name" type="text" class="text_pole" placeholder="Preset name (e.g., Casual, Armor)" />
+                        <button id="ot-save-preset-btn" class="menu_button" style="white-space:nowrap;" title="Save this character's current chat items as a preset">
+                            Save
+                        </button>
+                    </div>
+                    <div id="ot-preset-list" style="display:flex; flex-direction:column; gap:4px;"></div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+`;
+
 jQuery(async () => {
     const context = SillyTavern.getContext();
+    const settings = getSettings();
 
     $('#outfit-tracker-sidebar').remove();
     $('body').append(SIDEBAR_HTML);
+    if (settings.sidebarCollapsed) {
+        $('#outfit-tracker-sidebar').addClass('collapsed');
+    }
 
-    const drawerHtml = `
-        <div id="outfit-tracker-drawer-settings" class="inline-drawer">
-            <div class="inline-drawer-toggle inline-drawer-header">
-                <b>Outfit Tracker</b>
-                <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
-            </div>
-            <div class="inline-drawer-content">
-                <button id="ot-show-sidebar-btn" class="menu_button" style="width: 100%; white-space: normal;">
-                    Show / Hide Floating Sidebar
-                </button>
-            </div>
-        </div>
-    `;
     $('#outfit-tracker-drawer-settings').remove();
-    $('#extensions_settings').append(drawerHtml);
+    $('#extensions_settings').append(SETTINGS_DRAWER_HTML);
 
     const toggleSidebar = () => {
-        $('#outfit-tracker-sidebar').toggleClass('collapsed');
+        const panel = $('#outfit-tracker-sidebar');
+        panel.toggleClass('collapsed');
+        settings.sidebarCollapsed = panel.hasClass('collapsed');
+        saveSettings();
     };
 
     $('#ot-show-sidebar-btn').on('click', toggleSidebar);
@@ -680,41 +998,165 @@ jQuery(async () => {
 
     $('#ot-seed-btn').on('click', () => seedOutfitFromDescription());
     $('#ot-scan-btn').on('click', () => scanLatestMessageForChanges(false));
-    $('#ot-inject-prompt').on('change', () => updatePromptInjection());
+
+    $('#ot-auto-scan').on('change', (e) => {
+        settings.autoSyncAI = e.target.checked;
+        saveSettings();
+    });
+
+    $('#ot-auto-scan-user').on('change', (e) => {
+        settings.autoSyncUser = e.target.checked;
+        saveSettings();
+    });
+
+    $('#ot-inject-prompt').on('change', (e) => {
+        settings.injectPrompt = e.target.checked;
+        saveSettings();
+        updatePromptInjection();
+    });
+
+    // Extensions Drawer Settings Bindings
+    $('#ot-set-position').on('change', (e) => {
+        settings.injectionPosition = Number(e.target.value);
+        saveSettings();
+        updatePromptInjection();
+    });
+
+    $('#ot-set-depth').on('input change', (e) => {
+        settings.injectionDepth = Math.max(0, Number(e.target.value) || 0);
+        saveSettings();
+        updatePromptInjection();
+    });
+
+    $('#ot-set-role').on('change', (e) => {
+        settings.injectionRole = Number(e.target.value);
+        saveSettings();
+        updatePromptInjection();
+    });
+
+    $('#ot-set-header').on('input change', (e) => {
+        settings.promptHeader = e.target.value;
+        saveSettings();
+        updatePromptInjection();
+    });
+
+    $('#ot-set-unclothed').on('input change', (e) => {
+        settings.unclothedText = e.target.value;
+        saveSettings();
+        updatePromptInjection();
+    });
+
+    $('#ot-set-status-prefix').on('input change', (e) => {
+        settings.statusPrefix = e.target.value;
+        saveSettings();
+        updatePromptInjection();
+    });
+
+    $('#ot-add-status-btn').on('click', () => {
+        const input = $('#ot-new-status-input');
+        const val = input.val().trim();
+        if (!val) return;
+        if (!settings.statusPresets.includes(val)) {
+            settings.statusPresets.push(val);
+            saveSettings();
+            renderSettingsDrawer();
+            renderUI();
+        }
+        input.val('');
+    });
+
+    $('#ot-preset-char-select').on('change', (e) => {
+        selectedPresetCharKey = e.target.value;
+        renderCharacterPresetList();
+    });
+
+    $('#ot-save-preset-btn').on('click', () => {
+        if (!selectedPresetCharKey) return;
+        const nameInput = $('#ot-new-preset-name');
+        const presetName = nameInput.val().trim();
+        if (!presetName) {
+            toastr?.warning?.('Enter a name for the outfit preset first.');
+            return;
+        }
+
+        const activeChars = getActiveCharacters();
+        const target = activeChars.find((c) => c.key === selectedPresetCharKey);
+        if (!target) return;
+
+        const entry = ensureCharacterEntry(target.key, target.name);
+        if (!settings.characterPresets[selectedPresetCharKey]) {
+            settings.characterPresets[selectedPresetCharKey] = { defaultPresetId: null, presets: [] };
+        }
+
+        const bucket = settings.characterPresets[selectedPresetCharKey];
+        const clonedItems = entry.items.map((item) => ({
+            name: item.name,
+            status: item.status,
+            notes: item.notes,
+            isAccessory: Boolean(item.isAccessory),
+        }));
+
+        const existing = bucket.presets.find((p) => p.name.toLowerCase() === presetName.toLowerCase());
+        if (existing) {
+            existing.items = clonedItems;
+        } else {
+            bucket.presets.push({
+                id: crypto.randomUUID(),
+                name: presetName,
+                items: clonedItems,
+            });
+        }
+
+        saveSettings();
+        nameInput.val('');
+        renderCharacterPresetList();
+        toastr?.success?.(`Saved preset "${presetName}" for ${target.rawName}.`);
+    });
 
     $('#ot-add-item-btn').on('click', async () => {
         if (!selectedCharKey) return;
         const entry = getOutfitState().characters[selectedCharKey];
-        entry.unclothed = false;
         entry.items.push({
             id: crypto.randomUUID(),
             name: 'New item',
-            status: 'worn',
+            status: settings.statusPresets[0] || 'worn',
             notes: '',
+            isAccessory: false,
         });
         await persistOutfitState();
         renderUI();
     });
 
-    context.eventSource.on(context.event_types.CHAT_CHANGED, () => {
+    context.eventSource.on(context.event_types.CHAT_CHANGED, async () => {
         selectedCharKey = null;
+        selectedPresetCharKey = null;
         applySavedPanelPosition();
         renderUI();
-        updatePromptInjection();
+        renderSettingsDrawer();
+        await persistOutfitState();
     });
 
     if (context.event_types.CHAT_LOADED) {
         context.eventSource.on(context.event_types.CHAT_LOADED, () => {
             renderUI();
+            renderSettingsDrawer();
             updatePromptInjection();
         });
     }
 
     context.eventSource.on(context.event_types.CHARACTER_MESSAGE_RENDERED, async () => {
-        if ($('#ot-auto-scan').prop('checked')) {
+        if (getSettings().autoSyncAI) {
             await scanLatestMessageForChanges(false);
         }
     });
+
+    if (context.event_types.USER_MESSAGE_RENDERED) {
+        context.eventSource.on(context.event_types.USER_MESSAGE_RENDERED, async () => {
+            if (getSettings().autoSyncUser) {
+                await scanLatestMessageForChanges(false);
+            }
+        });
+    }
 
     if (context.event_types.MESSAGE_SWIPED) {
         context.eventSource.on(context.event_types.MESSAGE_SWIPED, async () => {
@@ -755,6 +1197,7 @@ jQuery(async () => {
     initDragBehavior();
     applySavedPanelPosition();
     renderUI();
+    renderSettingsDrawer();
     updatePromptInjection();
     console.log(`[${EXTENSION_NAME}] Loaded successfully.`);
 });
