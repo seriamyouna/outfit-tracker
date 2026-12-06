@@ -270,30 +270,6 @@ async function runQuietGeneration(promptText, maxTokens = 600) {
     return rawText;
 }
 
-    if (!rawText && typeof context.generateQuietPrompt === 'function') {
-        const result = await context.generateQuietPrompt({
-            quietPrompt: formattedPrompt,
-            quietToLoud: false,
-            skipWIAN: true,
-            responseLength: maxTokens,
-        });
-        console.log(`[${EXTENSION_NAME}] Quiet prompt returned:`, result);
-
-        if (typeof result === 'string') {
-            rawText = result;
-        } else if (result && typeof result === 'object') {
-            rawText = result.text ?? result.content ?? result.message ?? '';
-        }
-    }
-
-    // Re-attach the leading '{' if we prefilled it in Text Completion mode
-    if (isTextCompletion && rawText && !rawText.trim().startsWith('{')) {
-        rawText = '{' + rawText;
-    }
-
-    return rawText;
-}
-
 async function seedOutfitFromDescription() {
     if (isScanning || !selectedCharKey) return;
     const context = SillyTavern.getContext();
