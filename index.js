@@ -234,17 +234,24 @@ async function runQuietGeneration(promptText, maxTokens = 600) {
         throw new Error('SillyTavern.getContext().generateQuietPrompt is not available.');
     }
 
-    const result = await context.generateQuietPrompt(
-        promptText,
-        false,
-        true,
-        null,
-        null,
-        maxTokens,
-    );
+    const result = await context.generateQuietPrompt({
+        quietPrompt: promptText,
+        quietToLoud: false,
+        skipWIAN: true,
+        quietImage: null,
+        quietName: null,
+        responseLength: maxTokens,
+    });
 
     console.log(`[${EXTENSION_NAME}] Quiet prompt returned:`, result);
-    return result;
+
+    if (typeof result === 'string') {
+        return result;
+    }
+    if (result && typeof result === 'object') {
+        return result.text ?? result.content ?? result.message ?? '';
+    }
+    return '';
 }
 
 async function seedOutfitFromDescription() {
