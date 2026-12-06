@@ -228,30 +228,53 @@ function getCharacterSourceText(target) {
  */
 async function runQuietGeneration(promptText, maxTokens = 600) {
     const context = SillyTavern.getContext();
-    console.log(`[${EXTENSION_NAME}] Sending quiet prompt (len=${promptText.length})...`);
+    const isTextCompletion = context.mainApi === 'textgenerationwebui';
 
-    if (typeof context.generateQuietPrompt !== 'function') {
-        throw new Error('SillyTavern.getContext().generateQuietPrompt is not available.');
+    // Mistral-V7-Tekken models in Text Completion mode emit </s> immediately
+    // if a quiet prompt is appended after EOS without [INST]...[/INST] framing.
+    const formattedPrompt = isTextCompletion
+        ? `[INST] ${promptText}\nRespond with valid JSON only. [/INST]\n{`
+        : promptText;
+
+    console.log(`[${EXTENSION_NAME}] Sending quiet prompt (mode=${context.mainApi}, len=${formattedPrompt.length})...`);
+
+    let rawText = '';
+
+    if (typeof context.generateRaw === 'function') {
+        const rawResult = await context.generateRaw({
+            prompt: formattedPrompt,
+            quietToLoud: false,
+            skipWIAN: true,
+            responseLength: maxTokens,
+        });
+        console.log(`[${EXTENSION_NAME}] generateRaw returned:`, rawResult);
+        if (typeof rawResult === 'string') {
+            rawText = rawResult;
+        }
     }
 
-    const result = await context.generateQuietPrompt({
-        quietPrompt: promptText,
-        quietToLoud: false,
-        skipWIAN: true,
-        quietImage: null,
-        quietName: null,
-        responseLength: maxTokens,
-    });
+    if (!rawText && typeof context.generateQuietPrompt === 'function') {
+        const result = await context.generateQuietPrompt({
+            quietPrompt: formattedPrompt,
+            quietToLoud: false,
+            skipWIAN: true,
+            responseLength: maxTokens,
+        });
+        console.log(`[${EXTENSION_NAME}] Quiet prompt returned:`, result);
 
-    console.log(`[${EXTENSION_NAME}] Quiet prompt returned:`, result);
+        if (typeof result === 'string') {
+            rawText = result;
+        } else if (result && typeof result === 'object') {
+            rawText = result.text ?? result.content ?? result.message ?? '';
+        }
+    }
 
-    if (typeof result === 'string') {
-        return result;
+    // Re-attach the leading '{' if we prefilled it in Text Completion mode
+    if (isTextCompletion && rawText && !rawText.trim().startsWith('{')) {
+        rawText = '{' + rawText;
     }
-    if (result && typeof result === 'object') {
-        return result.text ?? result.content ?? result.message ?? '';
-    }
-    return '';
+
+    return rawText;
 }
 
 async function seedOutfitFromDescription() {
