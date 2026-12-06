@@ -221,121 +221,94 @@ function getCharacterSourceText(target) {
     return parts.join('\n\n').trim();
 }
 
-async function scanLatestMessageForChanges(isSwipe = false) {
-    if (isScanning) return;
+/**
+ * Calls SillyTavern's generateQuietPrompt using positional arguments
+ * (quietPrompt, quietToLoud, skipWIAN, quietImage, quietName, responseLength)
+ * and logs start/completion for easier debugging across generation backends.
+ */
+async function runQuietGeneration(promptText, maxTokens = 600) {
     const context = SillyTavern.getContext();
-    if (!context.chat || context.chat.length === 0) {
-        toastr?.info?.('No chat messages to sync yet.');
-        return;
+    console.log(`[${EXTENSION_NAME}] Sending quiet prompt (len=${promptText.length})...`);
+
+    if (typeof context.generateQuietPrompt !== 'function') {
+        throw new Error('SillyTavern.getContext().generateQuietPrompt is not available.');
     }
 
-    const msgIndex = context.chat.length - 1;
-    const lastMsg = context.chat[msgIndex];
-    if (!lastMsg || !lastMsg.mes) return;
+    const result = await context.generateQuietPrompt(
+        promptText,
+        false,
+        true,
+        null,
+        null,
+        maxTokens,
+    );
 
-    const swipeId = lastMsg.swipe_id ?? 0;
-    const state = getOutfitState();
-    const settings = getSettings();
+    console.log(`[${EXTENSION_NAME}] Quiet prompt returned:`, result);
+    return result;
+}
 
-    if (!state.snapshots[msgIndex]) {
-        state.snapshots[msgIndex] = {
-            preState: cloneCharactersState(state.characters),
-            swipes: {},
-        };
-    }
-
-    if (isSwipe && state.snapshots[msgIndex].swipes[swipeId]) {
-        state.characters = cloneCharactersState(state.snapshots[msgIndex].swipes[swipeId]);
-        await persistOutfitState();
-        renderUI();
-        return;
-    }
-
-    if (isSwipe) {
-        state.characters = cloneCharactersState(state.snapshots[msgIndex].preState);
-    }
-
+async function seedOutfitFromDescription() {
+    if (isScanning || !selectedCharKey) return;
+    const context = SillyTavern.getContext();
     const activeChars = getActiveCharacters();
-    if (activeChars.length === 0) return;
+    const target = activeChars.find((c) => c.key === selectedCharKey);
+    if (!target) return;
 
-    const personaName = (context.name1 || '').trim();
-    let target = activeChars.find((c) => !c.isUser && c.rawName === lastMsg.name);
-
-    if (!target && (lastMsg.is_user || (personaName && lastMsg.name === personaName))) {
-        target = activeChars.find((c) => c.isUser);
-    }
-    if (!target) {
-        target = activeChars[0];
+    const sourceText = getCharacterSourceText(target);
+    if (!sourceText) {
+        toastr?.warning?.(`No description found for ${target.rawName} to extract an outfit from.`);
+        return;
     }
 
     const charState = ensureCharacterEntry(target.key, target.name);
-    const allowedStatuses = settings.statusPresets.join('|');
 
     const quietPrompt = [
-        `Analyze the latest roleplay message and update ${target.rawName}'s current clothing/outfit state and physical condition note.`,
-        `Current tracked state JSON: ${JSON.stringify({
-            unclothed: charState.unclothed,
-            conditionNote: charState.conditionNote,
-            items: charState.items,
-        })}`,
-        `Latest message from ${lastMsg.name}: "${lastMsg.mes}"`,
+        `Extract ${target.rawName}'s initial/default worn clothing, armor, and notable accessories from the profile text below.`,
+        `Profile text:\n"""\n${sourceText.slice(0, 3500)}\n"""`,
         `Return ONLY valid JSON matching this exact schema (no markdown fences, no commentary):`,
-        `{"unclothed":boolean,"conditionNote":"string","items":[{"name":"string","status":"${allowedStatuses}","notes":"string","isAccessory":boolean}]}`,
-        `Rules:`,
-        `- Preserve existing items, "isAccessory" flags, and "conditionNote" unless explicitly changed in the message.`,
-        `- Update "conditionNote" for temporary non-clothing physical states (e.g., injuries, cuts, bandages, wet hair, dirt, exhaustion) ONLY if explicitly gained, changed, or healed in the message.`,
-        `- If "unclothed" is currently true, keep "unclothed": true and do NOT invent clothing items unless the message explicitly describes ${target.rawName} putting clothing on. Accessories ("isAccessory": true) stay worn even when unclothed unless explicitly removed.`,
-        `- Set "unclothed": true ONLY if the message explicitly describes ${target.rawName} removing all clothing or being completely unclothed.`,
+        `{"items":[{"name":"string","status":"worn","notes":"string","isAccessory":boolean}]}`,
+        `Mark eyewear, jewelry, hairpins, watches, or small worn accessories with "isAccessory": true, and garments/armor/footwear with "isAccessory": false.`,
+        `Include specific details (color, style, condition) in "notes" if mentioned. If no clothing is mentioned, return {"items":[]}.`,
     ].join('\n');
 
     isScanning = true;
     $('#ot-seed-btn, #ot-scan-btn').prop('disabled', true);
 
     try {
-        const rawResponse = await context.generateQuietPrompt({
-            quietPrompt,
-            quietToLoud: false,
-            skipWIAN: true,
-        });
-
-        console.log(`[${EXTENSION_NAME}] Raw Sync response:`, rawResponse);
+        const rawResponse = await runQuietGeneration(quietPrompt, 600);
+        console.log(`[${EXTENSION_NAME}] Raw Seed response:`, rawResponse);
 
         if (!rawResponse || !String(rawResponse).trim()) {
-            toastr?.warning?.('Sync returned an empty response from the model.');
+            toastr?.warning?.('Seed returned an empty response from the model. Check your response length / stop strings.');
             return;
         }
 
         const parsed = extractJsonObject(rawResponse);
-        if (!parsed || typeof parsed !== 'object') {
-            toastr?.error?.('Sync response did not contain valid JSON. Check the browser console (F12) for the raw output.');
+        if (!parsed || !Array.isArray(parsed.items)) {
+            toastr?.error?.('Seed response did not contain valid JSON. Check the browser console (F12) for the raw output.');
             return;
         }
 
-        if (typeof parsed.unclothed === 'boolean') {
-            charState.unclothed = parsed.unclothed;
-        }
-        if (typeof parsed.conditionNote === 'string') {
-            charState.conditionNote = parsed.conditionNote.trim();
-        }
-        if (Array.isArray(parsed.items)) {
-            charState.items = parsed.items
-                .map((item) => ({
-                    id: crypto.randomUUID(),
-                    name: String(item.name || '').trim(),
-                    status: String(item.status || settings.statusPresets[0] || 'worn').trim(),
-                    notes: String(item.notes || '').trim(),
-                    isAccessory: Boolean(item.isAccessory),
-                }))
-                .filter((item) => item.name.length > 0);
+        charState.items = parsed.items
+            .map((item) => ({
+                id: crypto.randomUUID(),
+                name: String(item.name || '').trim(),
+                status: String(item.status || 'worn').trim(),
+                notes: String(item.notes || '').trim(),
+                isAccessory: Boolean(item.isAccessory),
+            }))
+            .filter((item) => item.name.length > 0);
+
+        if (charState.items.some((i) => !i.isAccessory)) {
+            charState.unclothed = false;
         }
 
-        state.snapshots[msgIndex].swipes[swipeId] = cloneCharactersState(state.characters);
         await persistOutfitState();
         renderUI();
-        toastr?.success?.(`Synced outfit for ${target.rawName}.`);
+        toastr?.success?.(`Seeded ${charState.items.length} outfit item(s) for ${target.rawName}.`);
     } catch (err) {
-        console.error(`[${EXTENSION_NAME}] Failed to parse outfit update:`, err);
-        toastr?.error?.(`Sync failed: ${err.message || err}`);
+        console.error(`[${EXTENSION_NAME}] Failed to seed outfit:`, err);
+        toastr?.error?.(`Seed failed: ${err.message || err}`);
     } finally {
         isScanning = false;
         $('#ot-seed-btn, #ot-scan-btn').prop('disabled', false);
@@ -424,7 +397,10 @@ function updatePromptInjection() {
 async function scanLatestMessageForChanges(isSwipe = false) {
     if (isScanning) return;
     const context = SillyTavern.getContext();
-    if (!context.chat || context.chat.length === 0) return;
+    if (!context.chat || context.chat.length === 0) {
+        toastr?.info?.('No chat messages to sync yet.');
+        return;
+    }
 
     const msgIndex = context.chat.length - 1;
     const lastMsg = context.chat[msgIndex];
@@ -489,38 +465,45 @@ async function scanLatestMessageForChanges(isSwipe = false) {
     $('#ot-seed-btn, #ot-scan-btn').prop('disabled', true);
 
     try {
-        const rawResponse = await context.generateQuietPrompt({
-            quietPrompt,
-            quietToLoud: false,
-            skipWIAN: true,
-        });
+        const rawResponse = await runQuietGeneration(quietPrompt, 600);
+        console.log(`[${EXTENSION_NAME}] Raw Sync response:`, rawResponse);
+
+        if (!rawResponse || !String(rawResponse).trim()) {
+            toastr?.warning?.('Sync returned an empty response from the model.');
+            return;
+        }
 
         const parsed = extractJsonObject(rawResponse);
-        if (parsed && typeof parsed === 'object') {
-            if (typeof parsed.unclothed === 'boolean') {
-                charState.unclothed = parsed.unclothed;
-            }
-            if (typeof parsed.conditionNote === 'string') {
-                charState.conditionNote = parsed.conditionNote.trim();
-            }
-            if (Array.isArray(parsed.items)) {
-                charState.items = parsed.items
-                    .map((item) => ({
-                        id: crypto.randomUUID(),
-                        name: String(item.name || '').trim(),
-                        status: String(item.status || settings.statusPresets[0] || 'worn').trim(),
-                        notes: String(item.notes || '').trim(),
-                        isAccessory: Boolean(item.isAccessory),
-                    }))
-                    .filter((item) => item.name.length > 0);
-            }
+        if (!parsed || typeof parsed !== 'object') {
+            toastr?.error?.('Sync response did not contain valid JSON. Check the browser console (F12) for the raw output.');
+            return;
+        }
+
+        if (typeof parsed.unclothed === 'boolean') {
+            charState.unclothed = parsed.unclothed;
+        }
+        if (typeof parsed.conditionNote === 'string') {
+            charState.conditionNote = parsed.conditionNote.trim();
+        }
+        if (Array.isArray(parsed.items)) {
+            charState.items = parsed.items
+                .map((item) => ({
+                    id: crypto.randomUUID(),
+                    name: String(item.name || '').trim(),
+                    status: String(item.status || settings.statusPresets[0] || 'worn').trim(),
+                    notes: String(item.notes || '').trim(),
+                    isAccessory: Boolean(item.isAccessory),
+                }))
+                .filter((item) => item.name.length > 0);
         }
 
         state.snapshots[msgIndex].swipes[swipeId] = cloneCharactersState(state.characters);
         await persistOutfitState();
         renderUI();
+        toastr?.success?.(`Synced outfit for ${target.rawName}.`);
     } catch (err) {
         console.error(`[${EXTENSION_NAME}] Failed to parse outfit update:`, err);
+        toastr?.error?.(`Sync failed: ${err.message || err}`);
     } finally {
         isScanning = false;
         $('#ot-seed-btn, #ot-scan-btn').prop('disabled', false);
@@ -663,7 +646,6 @@ function renderUI() {
     const currentEntry = getOutfitState().characters[selectedCharKey];
     if (!currentEntry) return;
 
-    // Per-character status note & unclothed toggle box
     const statusBox = $('<div class="ot-char-status-box"></div>');
     const toggleRow = $('<div class="ot-char-status-row"></div>');
 
@@ -715,7 +697,6 @@ function renderUI() {
                     await persistOutfitState();
                 });
 
-            // Status preset dropdown + Custom option
             const isPresetValue = statusOptions.includes(item.status);
             const statusSelect = $('<select class="ot-status-select" title="Item status"></select>');
             for (const preset of statusOptions) {
@@ -750,7 +731,6 @@ function renderUI() {
                 }
             });
 
-            // Accessory toggle button
             const accBtn = $('<button class="menu_button ot-acc-btn" title="Accessory (stays active when Unclothed is checked)"><i class="fa-solid fa-glasses"></i></button>')
                 .toggleClass('active', Boolean(item.isAccessory))
                 .on('click', async () => {
@@ -792,7 +772,6 @@ function renderUI() {
 function renderSettingsDrawer() {
     const settings = getSettings();
 
-    // Populate injection settings
     $('#ot-set-position').val(String(settings.injectionPosition));
     $('#ot-set-depth').val(settings.injectionDepth);
     $('#ot-set-role').val(String(settings.injectionRole));
@@ -800,7 +779,6 @@ function renderSettingsDrawer() {
     $('#ot-set-unclothed').val(settings.unclothedText);
     $('#ot-set-status-prefix').val(settings.statusPrefix);
 
-    // Render customizable status preset chips
     const chipContainer = $('#ot-status-chips');
     chipContainer.empty();
     settings.statusPresets.forEach((statusVal, idx) => {
@@ -818,7 +796,6 @@ function renderSettingsDrawer() {
         chipContainer.append(chip);
     });
 
-    // Populate Character / Persona selector for recurring presets
     const activeChars = getActiveCharacters();
     const charSelect = $('#ot-preset-char-select');
     charSelect.empty();
@@ -1080,7 +1057,6 @@ jQuery(async () => {
         updatePromptInjection();
     });
 
-    // Extensions Drawer Settings Bindings
     $('#ot-set-position').on('change', (e) => {
         settings.injectionPosition = Number(e.target.value);
         saveSettings();
