@@ -221,28 +221,71 @@ function getCharacterSourceText(target) {
     return parts.join('\n\n').trim();
 }
 
-async function seedOutfitFromDescription() {
-    if (isScanning || !selectedCharKey) return;
+async function scanLatestMessageForChanges(isSwipe = false) {
+    if (isScanning) return;
     const context = SillyTavern.getContext();
-    const activeChars = getActiveCharacters();
-    const target = activeChars.find((c) => c.key === selectedCharKey);
-    if (!target) return;
-
-    const sourceText = getCharacterSourceText(target);
-    if (!sourceText) {
-        toastr?.warning?.(`No description found for ${target.rawName} to extract an outfit from.`);
+    if (!context.chat || context.chat.length === 0) {
+        toastr?.info?.('No chat messages to sync yet.');
         return;
     }
 
+    const msgIndex = context.chat.length - 1;
+    const lastMsg = context.chat[msgIndex];
+    if (!lastMsg || !lastMsg.mes) return;
+
+    const swipeId = lastMsg.swipe_id ?? 0;
+    const state = getOutfitState();
+    const settings = getSettings();
+
+    if (!state.snapshots[msgIndex]) {
+        state.snapshots[msgIndex] = {
+            preState: cloneCharactersState(state.characters),
+            swipes: {},
+        };
+    }
+
+    if (isSwipe && state.snapshots[msgIndex].swipes[swipeId]) {
+        state.characters = cloneCharactersState(state.snapshots[msgIndex].swipes[swipeId]);
+        await persistOutfitState();
+        renderUI();
+        return;
+    }
+
+    if (isSwipe) {
+        state.characters = cloneCharactersState(state.snapshots[msgIndex].preState);
+    }
+
+    const activeChars = getActiveCharacters();
+    if (activeChars.length === 0) return;
+
+    const personaName = (context.name1 || '').trim();
+    let target = activeChars.find((c) => !c.isUser && c.rawName === lastMsg.name);
+
+    if (!target && (lastMsg.is_user || (personaName && lastMsg.name === personaName))) {
+        target = activeChars.find((c) => c.isUser);
+    }
+    if (!target) {
+        target = activeChars[0];
+    }
+
     const charState = ensureCharacterEntry(target.key, target.name);
+    const allowedStatuses = settings.statusPresets.join('|');
 
     const quietPrompt = [
-        `Extract ${target.rawName}'s initial/default worn clothing, armor, and notable accessories from the profile text below.`,
-        `Profile text:\n"""\n${sourceText.slice(0, 3500)}\n"""`,
+        `Analyze the latest roleplay message and update ${target.rawName}'s current clothing/outfit state and physical condition note.`,
+        `Current tracked state JSON: ${JSON.stringify({
+            unclothed: charState.unclothed,
+            conditionNote: charState.conditionNote,
+            items: charState.items,
+        })}`,
+        `Latest message from ${lastMsg.name}: "${lastMsg.mes}"`,
         `Return ONLY valid JSON matching this exact schema (no markdown fences, no commentary):`,
-        `{"items":[{"name":"string","status":"worn","notes":"string","isAccessory":boolean}]}`,
-        `Mark eyewear, jewelry, hairpins, watches, or small worn accessories with "isAccessory": true, and garments/armor/footwear with "isAccessory": false.`,
-        `Include specific details (color, style, condition) in "notes" if mentioned. If no clothing is mentioned, return {"items":[]}.`,
+        `{"unclothed":boolean,"conditionNote":"string","items":[{"name":"string","status":"${allowedStatuses}","notes":"string","isAccessory":boolean}]}`,
+        `Rules:`,
+        `- Preserve existing items, "isAccessory" flags, and "conditionNote" unless explicitly changed in the message.`,
+        `- Update "conditionNote" for temporary non-clothing physical states (e.g., injuries, cuts, bandages, wet hair, dirt, exhaustion) ONLY if explicitly gained, changed, or healed in the message.`,
+        `- If "unclothed" is currently true, keep "unclothed": true and do NOT invent clothing items unless the message explicitly describes ${target.rawName} putting clothing on. Accessories ("isAccessory": true) stay worn even when unclothed unless explicitly removed.`,
+        `- Set "unclothed": true ONLY if the message explicitly describes ${target.rawName} removing all clothing or being completely unclothed.`,
     ].join('\n');
 
     isScanning = true;
@@ -255,28 +298,44 @@ async function seedOutfitFromDescription() {
             skipWIAN: true,
         });
 
+        console.log(`[${EXTENSION_NAME}] Raw Sync response:`, rawResponse);
+
+        if (!rawResponse || !String(rawResponse).trim()) {
+            toastr?.warning?.('Sync returned an empty response from the model.');
+            return;
+        }
+
         const parsed = extractJsonObject(rawResponse);
-        if (parsed && Array.isArray(parsed.items)) {
+        if (!parsed || typeof parsed !== 'object') {
+            toastr?.error?.('Sync response did not contain valid JSON. Check the browser console (F12) for the raw output.');
+            return;
+        }
+
+        if (typeof parsed.unclothed === 'boolean') {
+            charState.unclothed = parsed.unclothed;
+        }
+        if (typeof parsed.conditionNote === 'string') {
+            charState.conditionNote = parsed.conditionNote.trim();
+        }
+        if (Array.isArray(parsed.items)) {
             charState.items = parsed.items
                 .map((item) => ({
                     id: crypto.randomUUID(),
                     name: String(item.name || '').trim(),
-                    status: String(item.status || 'worn').trim(),
+                    status: String(item.status || settings.statusPresets[0] || 'worn').trim(),
                     notes: String(item.notes || '').trim(),
                     isAccessory: Boolean(item.isAccessory),
                 }))
                 .filter((item) => item.name.length > 0);
-
-            if (charState.items.some((i) => !i.isAccessory)) {
-                charState.unclothed = false;
-            }
-
-            await persistOutfitState();
-            renderUI();
-            toastr?.success?.(`Seeded ${charState.items.length} outfit item(s) for ${target.rawName}.`);
         }
+
+        state.snapshots[msgIndex].swipes[swipeId] = cloneCharactersState(state.characters);
+        await persistOutfitState();
+        renderUI();
+        toastr?.success?.(`Synced outfit for ${target.rawName}.`);
     } catch (err) {
-        console.error(`[${EXTENSION_NAME}] Failed to seed outfit:`, err);
+        console.error(`[${EXTENSION_NAME}] Failed to parse outfit update:`, err);
+        toastr?.error?.(`Sync failed: ${err.message || err}`);
     } finally {
         isScanning = false;
         $('#ot-seed-btn, #ot-scan-btn').prop('disabled', false);
@@ -470,13 +529,19 @@ async function scanLatestMessageForChanges(isSwipe = false) {
 
 function extractJsonObject(text) {
     if (!text) return null;
-    const cleaned = text.replace(/```json|```/gi, '').trim();
+    const cleaned = String(text)
+        .replace(/```(?:json)?|```/gi, '')
+        .trim();
     const firstBrace = cleaned.indexOf('{');
     const lastBrace = cleaned.lastIndexOf('}');
     if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) return null;
 
+    const candidate = cleaned
+        .slice(firstBrace, lastBrace + 1)
+        .replace(/,\s*([}\]])/g, '$1');
+
     try {
-        return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+        return JSON.parse(candidate);
     } catch {
         return null;
     }
