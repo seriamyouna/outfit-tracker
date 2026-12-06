@@ -230,10 +230,8 @@ async function runQuietGeneration(promptText, maxTokens = 600) {
     const context = SillyTavern.getContext();
     const isTextCompletion = context.mainApi === 'textgenerationwebui';
 
-    // Mistral-V7-Tekken models in Text Completion mode emit </s> immediately
-    // if a quiet prompt is appended after EOS without [INST]...[/INST] framing.
     const formattedPrompt = isTextCompletion
-        ? `[INST] ${promptText}\nRespond with valid JSON only. [/INST]\n{`
+        ? `[INST] ${promptText}\nOutput only a single raw JSON object with no markdown fences or extra text. [/INST]`
         : promptText;
 
     console.log(`[${EXTENSION_NAME}] Sending quiet prompt (mode=${context.mainApi}, len=${formattedPrompt.length})...`);
@@ -252,6 +250,25 @@ async function runQuietGeneration(promptText, maxTokens = 600) {
             rawText = rawResult;
         }
     }
+
+    if (!rawText && typeof context.generateQuietPrompt === 'function') {
+        const result = await context.generateQuietPrompt({
+            quietPrompt: formattedPrompt,
+            quietToLoud: false,
+            skipWIAN: true,
+            responseLength: maxTokens,
+        });
+        console.log(`[${EXTENSION_NAME}] Quiet prompt returned:`, result);
+
+        if (typeof result === 'string') {
+            rawText = result;
+        } else if (result && typeof result === 'object') {
+            rawText = result.text ?? result.content ?? result.message ?? '';
+        }
+    }
+
+    return rawText;
+}
 
     if (!rawText && typeof context.generateQuietPrompt === 'function') {
         const result = await context.generateQuietPrompt({
