@@ -1267,30 +1267,28 @@ jQuery(async () => {
     // Inside outfit-tracker/index.js, near the end of jQuery(async () => { ... });
     window.outfitTrackerAPI = {
       getState: () => {
-        const ctx = getContext();
-        // Return whatever key your outfit tracker uses in ctx.chatMetadata
+        const ctx = SillyTavern.getContext();
         return ctx.chatMetadata?.outfitTracker || null;
       },
     
       updateItem: async (charName, itemName, updates) => {
-        const ctx = getContext();
+        const ctx = SillyTavern.getContext();
         const state = ctx.chatMetadata?.outfitTracker;
         if (!state || !state[charName]) return false;
     
-        // Adapt this lookup to match your outfit/item array structure
         const item = state[charName].items?.find(
           i => i.name.toLowerCase() === itemName.toLowerCase()
         );
         if (!item) return false;
     
-        Object.assign(item, updates); // e.g., { description, status }
-        await saveMetadata();         // Use your existing save call
-        renderSidebar();              // Use your existing UI refresh function
+        Object.assign(item, updates);
+        await saveMetadata();
+        renderSidebar();
         return true;
       },
     
       removeItem: async (charName, itemName) => {
-        const ctx = getContext();
+        const ctx = SillyTavern.getContext();
         const state = ctx.chatMetadata?.outfitTracker;
         if (!state || !state[charName]?.items) return false;
     
