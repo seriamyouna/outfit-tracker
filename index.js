@@ -1301,7 +1301,7 @@ jQuery(async () => {
         if (typeof saveMetadata === 'function') await saveMetadata();
         else ctx.saveMetadataDebounced?.();
     
-        if (typeof renderSidebar === 'function') renderSidebar();
+        if (typeof renderUI === 'function') renderUI();
         return true;
       },
     
@@ -1320,7 +1320,7 @@ jQuery(async () => {
         if (typeof saveMetadata === 'function') await saveMetadata();
         else ctx.saveMetadataDebounced?.();
     
-        if (typeof renderSidebar === 'function') renderSidebar();
+        if (typeof renderUI === 'function') renderUI();
         return true;
       },
     };
