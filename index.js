@@ -1268,35 +1268,59 @@ jQuery(async () => {
     window.outfitTrackerAPI = {
       getState: () => {
         const ctx = SillyTavern.getContext();
-        return ctx.chatMetadata?.outfitTracker || null;
+        return ctx.chatMetadata?.['outfit_tracker_v1']?.characters || null;
+      },
+    
+      _findCharacter: (charName) => {
+        const ctx = SillyTavern.getContext();
+        const chars = ctx.chatMetadata?.['outfit_tracker_v1']?.characters;
+        if (!chars) return null;
+    
+        const target = String(charName || '').trim().toLowerCase();
+        // Exact key match (e.g., "Ioka.png" or "__user__")
+        if (chars[charName]) return chars[charName];
+        // Display name match (e.g., "Ioka" -> chars['Ioka.png'])
+        return Object.values(chars).find(
+          c => c?.name && c.name.trim().toLowerCase() === target
+        ) || null;
       },
     
       updateItem: async (charName, itemName, updates) => {
         const ctx = SillyTavern.getContext();
-        const state = ctx.chatMetadata?.outfitTracker;
-        if (!state || !state[charName]) return false;
+        const charObj = window.outfitTrackerAPI._findCharacter(charName);
+        if (!charObj?.items) return false;
     
-        const item = state[charName].items?.find(
-          i => i.name.toLowerCase() === itemName.toLowerCase()
-        );
+        const target = String(itemName || '').trim().toLowerCase();
+        const item =
+          charObj.items.find(i => i?.name?.trim().toLowerCase() === target) ||
+          charObj.items.find(i => i?.name?.trim().toLowerCase().includes(target));
         if (!item) return false;
     
         Object.assign(item, updates);
-        await saveMetadata();
-        renderSidebar();
+    
+        if (typeof saveMetadata === 'function') await saveMetadata();
+        else ctx.saveMetadataDebounced?.();
+    
+        if (typeof renderSidebar === 'function') renderSidebar();
         return true;
       },
     
       removeItem: async (charName, itemName) => {
         const ctx = SillyTavern.getContext();
-        const state = ctx.chatMetadata?.outfitTracker;
-        if (!state || !state[charName]?.items) return false;
+        const charObj = window.outfitTrackerAPI._findCharacter(charName);
+        if (!charObj?.items) return false;
     
-        state[charName].items = state[charName].items.filter(
-          i => i.name.toLowerCase() !== itemName.toLowerCase()
+        const target = String(itemName || '').trim().toLowerCase();
+        const before = charObj.items.length;
+        charObj.items = charObj.items.filter(
+          i => i?.name?.trim().toLowerCase() !== target
         );
-        await saveMetadata();
-        renderSidebar();
+        if (charObj.items.length === before) return false;
+    
+        if (typeof saveMetadata === 'function') await saveMetadata();
+        else ctx.saveMetadataDebounced?.();
+    
+        if (typeof renderSidebar === 'function') renderSidebar();
         return true;
       },
     };
